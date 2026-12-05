@@ -17,8 +17,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -79,6 +81,8 @@ void waitTicks(std::atomic<bool>& stop, int tenths) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 }
+
+void debugReplenishSelfCheck();   // 定义在下面（静默补货那一段）
 
 void runTopUp() {
     auto& cfg  = Config::getInstance();
@@ -184,28 +188,28 @@ void runTopUp() {
         log().info("[RTP][预落点池] 补齐完成（{}ms）: {}", ms, pool.diagInfo());
     };
 
-    // ⑤ **第一轮补齐（不等落点表）**：未加载类那 3000 个点完全来自 cubiomes 推算, 与存档无关,
-    //    没有理由等存档索引/重算完。先建起来, 这样开服十几秒后池就能用了 ——
-    //    实测有人开服 43 秒传送、池还差 2 秒才建好, 于是退回"均匀随机点"撞上一块大洋,
-    //    白生成 5.8 秒。早一轮就绪就不会有这种窗口。
+    // ⑤ **第一轮补齐（不等存档）**：未加载类那批点完全来自 cubiomes 推算, 与存档无关,
+    //    没有理由等存档索引/重算完。先建起来, 这样开服十几秒后池就能用了。
     topUpAll(false);
     pool.save();
 
-    // ⑥ 等落点表就绪（已加载类要从它取点）→ 第二轮补齐补上已加载类。
-    //    要么超时放弃已加载类，未加载类照样能用。
+    // ⑥ 等存档索引就绪 → 第二轮补齐补上已加载类。
+    //    · lite 模式（默认）: 索引只读 footer+index block, 3 秒内就好; 等 60 秒足够
+    //    · full 模式: 老行为（重建会等空服, 最多 30 分钟）
     bool archiveReady = false;
-    // 上限 35 分钟: 落点表重建会"等空服"最多 30 分钟，这里必须比它长，否则池的"已加载类"
-    // 补齐会被饿死（未加载类早已就绪, 不受影响）。
-    for (int i = 0; i < 21000 && !sStop.load(std::memory_order_acquire); i++) {
-        if (ArchiveScanner::getInstance().landingsReady()) {
+    bool const liteArch = ArchiveScanner::getInstance().liteMode();
+    int const  waitLoops = liteArch ? 600 : 21000;   // 每轮 100ms
+    for (int i = 0; i < waitLoops && !sStop.load(std::memory_order_acquire); i++) {
+        auto& arch = ArchiveScanner::getInstance();
+        if (liteArch ? arch.ready() : arch.landingsReady()) {
             archiveReady = true;
             break;
         }
         waitTicks(sStop, 10);
     }
     if (!archiveReady) {
-        log().warn("[RTP][预落点池] 落点表尚未就绪（可能预计算被关或世界很大）, "
-                   "已加载类留待下次补齐; 未加载类已就绪, 随机传送不受影响");
+        log().warn("[RTP][预落点池] 存档索引尚未就绪（可能预计算被关或世界很大）, "
+                   "已加载类留待静默补货时补; 未加载类已就绪, 随机传送不受影响");
     } else {
         topUpAll(true);
     }
@@ -214,14 +218,14 @@ void runTopUp() {
     // ⑦ 自检：跑一批合成抽取，确认 pick() 真的能命中、落点在半径内、抖动在命中半径内。
     // 为什么每次都跑（而不是放在 debug 开关下）：pick() 一旦有问题（比如桶索引没建起来），
     // 表现是"静默永远走降级"——不报错、功能看起来正常、只是慢。只有把这个数字打出来才看得见。
-    // 成本：每个维度 500 次抽取 ≈ 几十毫秒，且只在后台线程、开服后一次性。
+    // 成本：每个维度 200 次抽取 ≈ 十几毫秒，且只在后台线程、开服后一次性。
     {
         for (int dim = 0; dim <= 2; dim++) {
             auto const reg = pool.regionOf(dim);
             if (!reg.valid) continue;
             int    hits = 0, tier0 = 0, tier1 = 0;
             double dsum = 0, dmin = 1e18, dmax = 0;
-            constexpr int kTrials = 500;
+            constexpr int kTrials = 200;
             for (int i = 0; i < kTrials; i++) {
                 PreLandingPool::Pick pk{};
                 uint64_t const s = 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1) + 12345;
@@ -246,14 +250,105 @@ void runTopUp() {
                        dmax, reg.radius);
         }
     }
+
+    // ⑧ 静默补货自检（只有 debug 开着才跑，见 debugReplenishSelfCheck）
+    debugReplenishSelfCheck();
 }
 
 // 池的起跑时机和落点表分开：落点表要扫 .ldb + 逐 chunk 解码（磁盘重活）所以延后 45 秒，
 // 池只是读一个 100KB 的缓存 + cubiomes 纯 CPU 推算，而且未加载类那批点压根不依赖存档，
 // 没理由陪它等（实测有人开服第 43 秒传送、池还差 2 秒没好，只好退回均匀随机点，白生成 5.8 秒）。
-inline constexpr int RTP_POOL_DEFER_SECONDS = 5;
+inline constexpr int RTP_POOL_DEFER_SECONDS = 3;
+
+// 调试自检：开 debug 时消费掉一个池点并立刻请求补货，用来验证"静默补货"这条链路真的通
+// （不动其它点；补回来的点会重新入库）。生产环境 debug 关着就不会跑。
+void debugReplenishSelfCheck() {
+    if (!Config::getInstance().debug()) return;
+    auto& pool = PreLandingPool::getInstance();
+    for (int dim = 0; dim <= 2; dim++) {
+        auto const reg = pool.regionOf(dim);
+        if (!reg.valid || pool.count(dim, kPlTierLoaded, true) == 0) continue;
+        PreLandingPool::Pick pk{};
+        if (!pool.pick(dim, reg.originX, reg.originZ, reg.radius, 0xC0FFEE, 0, 0, 0, pk,
+                       kPlTierLoaded)) {
+            continue;
+        }
+        int tier = -1;
+        if (pool.consumePoint(dim, pk.x, pk.z, tier)) {
+            auto const before = pool.count(dim, kPlTierLoaded, true);
+            requestPoolReplenish(dim);
+            log().info("[RTP][预落点池] 补货自检: 消费 ({},{}) 后库存 {} → 已请求补货", pk.x, pk.z, before);
+        }
+        break;
+    }
+}
+
+// ── 静默补货 ────────────────────────────────────────────────────────────────
+// 每次随机传送用掉一个池点时, 主线程只把"待补次数"加一（零等待、零 IO）;
+// 后台线程看到计数就把缺口补上（lite 模式下补一个点约 0.5~1ms）。
+std::atomic<int>              sReplenishPending{0};
+std::mutex                    sReplenishMutex;
+std::condition_variable       sReplenishCv;
+std::atomic<unsigned long long> sReplenishRequested{0};
+std::atomic<unsigned long long> sReplenishDone{0};
+std::atomic<long long>          sReplenishLastMs{0};
+
+// 补货循环: 常驻在后台线程里, 只在有请求时干活
+void replenishLoop() {
+    auto& pool = PreLandingPool::getInstance();
+    while (!sStop.load(std::memory_order_acquire)) {
+        int want = 0;
+        {
+            std::unique_lock<std::mutex> lk(sReplenishMutex);
+            sReplenishCv.wait_for(lk, std::chrono::milliseconds(500), [] {
+                return sStop.load(std::memory_order_acquire)
+                    || sReplenishPending.load(std::memory_order_acquire) > 0;
+            });
+            if (sStop.load(std::memory_order_acquire)) break;
+            want = sReplenishPending.exchange(0, std::memory_order_acq_rel);
+        }
+        if (want <= 0) continue;
+        // 一次最多补 8 个（连续传送几次的量）, 多出来的下一次循环继续
+        if (want > 8) {
+            sReplenishPending.fetch_add(want - 8, std::memory_order_acq_rel);
+            want = 8;
+        }
+        auto const t0 = std::chrono::steady_clock::now();
+        unsigned long long added = 0;
+        for (int dim = 0; dim <= 2 && !sStop.load(std::memory_order_acquire); dim++) {
+            auto const reg = pool.regionOf(dim);
+            if (!reg.valid) continue;
+            auto const r = pool.topUp(dim);
+            added += r.loadedAdded + r.unloadedAdded;
+        }
+        auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        sReplenishDone.fetch_add(1, std::memory_order_relaxed);
+        sReplenishLastMs.store((long long)ms, std::memory_order_relaxed);
+        if (added > 0) {
+            RTP_DBG("[RTP][预落点池] 静默补货 +{} 点（{}ms）: {}", added, ms, pool.diagInfo());
+        }
+        (void)want;
+    }
+}
 
 } // namespace
+
+void requestPoolReplenish(int dimid) {
+    (void)dimid;   // 补货按维度轮询, 这里只需要"有缺口"这个信号
+    sReplenishRequested.fetch_add(1, std::memory_order_relaxed);
+    sReplenishPending.fetch_add(1, std::memory_order_acq_rel);
+    sReplenishCv.notify_one();
+}
+
+ReplenishStats poolReplenishStats() {
+    ReplenishStats s;
+    s.requested = sReplenishRequested.load(std::memory_order_relaxed);
+    s.done      = sReplenishDone.load(std::memory_order_relaxed);
+    s.added     = sReplenishDone.load(std::memory_order_relaxed);
+    s.lastCostMs = sReplenishLastMs.load(std::memory_order_relaxed);
+    return s;
+}
 
 void startLandingPoolService() {
     if (sThread) return;   // 幂等
@@ -263,7 +358,7 @@ void startLandingPoolService() {
     }
     sStop.store(false, std::memory_order_release);
     sThread = std::make_unique<std::thread>([] {
-        log().info("[RTP][预落点池] 已安排后台建池（{}s 后开始; 未加载类不等落点表, 只补缺口）",
+        log().info("[RTP][预落点池] 已安排后台建池（{}s 后开始; 只补缺口, 之后进行静默补货）",
                    RTP_POOL_DEFER_SECONDS);
         waitTicks(sStop, RTP_POOL_DEFER_SECONDS * 10);
         if (sStop.load(std::memory_order_acquire)) return;
@@ -271,12 +366,20 @@ void startLandingPoolService() {
             runTopUp();
         } catch (...) {
             log().warn("[RTP][预落点池] 建池过程抛出异常, 已放弃（随机传送走原有降级路径）");
+            return;
+        }
+        // 进入常驻的"静默补货"循环（随机传送用掉点就补一个, 玩家不用等）
+        try {
+            replenishLoop();
+        } catch (...) {
+            log().warn("[RTP][预落点池] 静默补货循环异常退出");
         }
     });
 }
 
 void stopLandingPoolService() {
     sStop.store(true, std::memory_order_release);
+    sReplenishCv.notify_all();
     if (sThread && sThread->joinable()) sThread->join();
     sThread.reset();
 }

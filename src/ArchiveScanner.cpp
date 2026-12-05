@@ -1,4 +1,4 @@
-﻿// ArchiveScanner.cpp - RTP 存档直读封装实现
+// ArchiveScanner.cpp - RTP 存档直读封装实现
 // dbPath 定位: 可执行文件目录 / server.properties 的 level-name → worlds/<name>/db
 // （与 ZXPanel 地图渲染同一套逻辑, 已验证）。
 #include "ArchiveScanner.h"
@@ -124,7 +124,7 @@ void ArchiveScanner::startAsync() {
 
     // 配置关掉预计算: 完全不碰存档（不建索引、不扫 .ldb、不读缓存）, RTP 走内存/生成路径
     if (!Config::getInstance().landingPrecomputeEnabled()) {
-        scannerLogger().info("[RTP][落点表] 预计算已关闭（randomTeleport.precompute.enabled=false）, "
+        scannerLogger().info("[RTP][存档] 预计算已关闭（randomTeleport.precompute.enabled=false）, "
                              "随机传送走内存/区块生成路径");
         return;
     }
@@ -136,15 +136,74 @@ void ArchiveScanner::startAsync() {
         return;
     }
 
-    // ① 先试缓存: 世界没变就直接用（开服阶段只读几 MB, 不抢磁盘、不重算）
-    if (tryLoadLandingsCache(dbPath)) return;
-
-    // reader 在派生线程之前创建: shutdown 才能拿到它并请求中断
-    // （否则关服/重载会被 join 卡住, 必须等整份索引扫完）
     {
         std::lock_guard<std::mutex> lk(mMutex);
         mReader = std::make_unique<BedrockLevelReader>(dbPath);
     }
+
+    // ── 轻量模式（默认）: 只读 footer + index block, 不遍历数据块 ──────────────
+    // 开服开销与存档大小基本无关（每个 .ldb 两次小读）。落点不再"整表预计算",
+    // 改成按需点算（见 PreLandingPool::harvestLoaded 的采样路径）。
+    if (Config::getInstance().landingPrecomputeLite()) {
+        mLiteMode.store(true, std::memory_order_release);
+        mOpenThread = std::make_unique<std::thread>([this]() {
+            // 首次等 3 秒（让开服那阵磁盘/CPU 忙过去）。lite 索引本身是毫秒级,
+            // 不需要像全量模式那样等空服 + 推迟 45 秒。
+            //
+            // ⚠ 失败必须重试: leveldb 先把新写入追加到 <n>.log（写前日志）, 只有 compaction
+            //   之后才落成 .ldb。所以冷启动时（尤其上一次是非正常关闭）db 目录里可能一个
+            //   .ldb 都没有, 而 compaction 要等这次开服跑一阵才发生。以前"只试一次、失败就
+            //   永久放弃", 后果是本次开服的存档快路径全程是死的 —— 实测症状: 开局 0ms 报
+            //   "轻量索引建立失败", 之后每次 /tpr 都只能靠生成地形, 而生成路径在 26.60 上
+            //   不通（createNewChunk 推不动区块）, 于是每一次随机传送都"没有找到安全位置"。
+            for (int attempt = 1;; attempt++) {
+                // 首次 3 秒; 之后 15 秒起, 每失败 10 次把间隔翻倍, 最长 2 分钟
+                // （长期没有 .ldb 的世界不该被每 15 秒敲一次盘）
+                int const waitMs = (attempt == 1)
+                    ? RTP_LITE_OPEN_FIRST_DELAY_MS
+                    : std::min(RTP_LITE_OPEN_RETRY_MS * (1 + attempt / 10), RTP_LITE_OPEN_RETRY_MAX_MS);
+                for (int i = 0; i < waitMs / 100; i++) {
+                    if (mStopping.load(std::memory_order_acquire)) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (mStopping.load(std::memory_order_acquire)) return;
+
+                auto reader = mReader.get();
+                if (reader == nullptr) return;
+                auto const t0 = std::chrono::steady_clock::now();
+                bool       ok = false;
+                try {
+                    ok = reader->openLite();
+                } catch (...) {
+                    ok = false;
+                }
+                auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                if (mStopping.load(std::memory_order_acquire)) return;
+                if (!ok) {
+                    // 前 3 次每次都报（开服排查要看得到）, 之后每 20 次报一条
+                    if (attempt <= 3 || (attempt % 20) == 0) {
+                        int const nextSec = std::min(RTP_LITE_OPEN_RETRY_MS * (1 + (attempt + 1) / 10),
+                                                     RTP_LITE_OPEN_RETRY_MAX_MS) / 1000;
+                        scannerLogger().warn(
+                            "[RTP][存档] 轻量索引建立失败(第{}次, {}ms): {} —— {} 秒后重试"
+                            "（存档里还没有 .ldb 时属正常: BDS 的 compaction 落盘后会自动就绪）",
+                            attempt, ms, reader->diagInfo(), nextSec);
+                    }
+                    continue;
+                }
+                mReady.store(true, std::memory_order_release);
+                scannerLogger().info("[RTP][存档] 轻量索引就绪({}ms, 第{}次尝试, 只读 footer+index "
+                                     "block): {} | 落点改为按需点算（不再整表预计算）",
+                                     ms, attempt, reader->diagInfo());
+                return;
+            }
+        });
+        return;
+    }
+
+    // ① 先试缓存: 世界没变就直接用（开服阶段只读几 MB, 不抢磁盘、不重算）
+    if (tryLoadLandingsCache(dbPath)) return;
 
     mOpenThread = std::make_unique<std::thread>([this, dbPath]() {
         // 推迟到开服后 45 秒再重算: 整轮 .ldb 扫描 + 逐 chunk 解码会占满磁盘, 和开服抢资源
@@ -281,6 +340,70 @@ void ArchiveScanner::shutdown() {
 
 bool ArchiveScanner::landingsReady() const {
     return ready() && mReader && mReader->landingsReady();
+}
+
+bool ArchiveScanner::landingsComplete() const {
+    if (!ready() || !mReader) return false;
+    if (liteMode()) return false;                   // lite 模式没有整表
+    return mReader->landingsReady() && !mReader->landingsCapped();
+}
+
+bool ArchiveScanner::sampleChunkCoords(int dim, uint64_t seed, int& cx, int& cz) {
+    if (!ready() || !mReader) return false;
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (!mReader) return false;
+    try {
+        return mReader->sampleChunk(dim, seed, cx, cz);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ArchiveScanner::computeLanding(int cx, int cz, int dim, BedrockLevelReader::Landing& out) {
+    if (!ready() || !mReader) return false;
+    auto const& dangerShort = Config::getInstance().dangerShortBlocks();
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (!mReader) return false;
+    try {
+        return mReader->landingForChunk(cx, cz, dim, {dangerShort.begin(), dangerShort.end()}, out);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ArchiveScanner::hasChunk(int cx, int cz, int dim) {
+    if (!ready() || !mReader) return false;
+    std::lock_guard<std::mutex> lk(mMutex);
+    if (!mReader) return false;
+    try {
+        return mReader->hasChunk(cx, cz, dim);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ArchiveScanner::dimHasData(int dim) {
+    if (dim < 0 || dim > 2) return false;
+    int8_t cached = mDimHasData[dim].load(std::memory_order_relaxed);
+    if (cached >= 0) return cached != 0;
+    if (!ready() || !mReader) return false;
+    bool has = false;
+    try {
+        if (liteMode()) {
+            // 抽 4 次: 抽到任何一个该维度的 chunk 就算有
+            for (int i = 0; i < 4 && !has; i++) {
+                int cx = 0, cz = 0;
+                if (!mReader->sampleChunk(dim, 0x9E3779B97F4A7C15ull * (uint64_t)(i + 1), cx, cz)) break;
+                has = true;
+            }
+        } else {
+            has = mReader->landingCountForDim(dim) > 0;
+        }
+    } catch (...) {
+        has = false;
+    }
+    mDimHasData[dim].store((int8_t)(has ? 1 : 0), std::memory_order_relaxed);
+    return has;
 }
 
 size_t ArchiveScanner::landingCount() const {

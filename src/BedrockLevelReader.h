@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // BedrockLevelReader: 直接解析存档里的 .ldb (SSTable), 不经过 leveldb 库 ——
 // BDS 占着 LOCK、MANIFEST/WAL 是 Mojang v2 记录格式、压缩类型也非标准, DB::Open 走不通。
 // 只索引 subchunk key(0x2F); 新版 key 带 8 字节写入序号后缀, 查询按前缀取最新版本。
@@ -64,6 +64,24 @@ public:
     bool buildLandings(std::vector<std::string> const& dangerShort,
                        std::function<void(size_t, size_t)> const& onProgress,
                        size_t maxChunks = 0);
+
+    // ── 轻量模式（默认）────────────────────────────────────────────────────────
+    // openLite() 只读每个 .ldb 的 footer + index block（几 KB/文件）, **不遍历数据块**:
+    // 大存档的整轮索引（解压全部 block, 几分钟 CPU）直接省掉, 开服开销降到毫秒级。
+    // 需要某个区块时再按 leveldb 的方式点查（index block 二分 → 读 1~2 个数据块）。
+    // 单次点查 ≈ 几十微秒, 于是"在存档里算一个落点"从"扫全表"变成"读一块"。
+    bool openLite();
+    bool liteMode() const { return mLiteOpen; }
+
+    // 随机抽一个"存档里确实有 subchunk 数据"的 chunk（按数据块加权, 偏向玩家真正去过的地方）。
+    bool sampleChunk(int dim, uint64_t seed, int& cx, int& cz);
+
+    // 该 chunk 在存档里是否存在（点查; 结果带小缓存）
+    bool hasChunk(int cx, int cz, int dim);
+
+    // 直接算一个 chunk 的安全落点（点查: 只读这个 chunk 涉及的 1~2 个数据块）
+    bool landingForChunk(int cx, int cz, int dim,
+                         std::unordered_set<std::string> const& dangerShort, Landing& out);
 
     // 查表: 返回 false = 存档里没有该 chunk（从未生成, 或表尚未覆盖）
     bool lookupLanding(int cx, int cz, int dim, Landing& out) const;
@@ -264,6 +282,47 @@ private:
     //   false = 10B：cx+cz+0x2F+subY（老格式）
     //   true  = 14B：cx+cz+dim(0)+0x2F+subY（部分 BDS 版本/新格式）
     bool mOverworldKeyHasDim = false;
+    // key 格式是否已确定（lite 模式靠抽样探测; 未定时主世界查询两种都试一次）
+    bool mKeyFormatKnown = false;
+
+    // ── 轻量索引（lite 模式）─────────────────────────────────────────────────
+    // 每个 .ldb 只保留: index block 的位置/类型 + 首末 separator key + 数据块数。
+    // 内存 ≈ 文件数 × 几十字节（全量索引是"每 subchunk 一条 20B", 差好几个数量级）。
+    struct LiteFile {
+        int         fileIdx{-1};
+        uint64_t    indexOff{0};
+        uint32_t    indexSize{0};
+        uint8_t     indexType{0};
+        std::string minSep;    // 第一条 index entry 的 key（≤ 文件里最小的 key）
+        std::string maxSep;    // 最后一条 index entry 的 key（≥ 文件里最大的 key）
+        uint32_t    blockCount{0};
+    };
+    std::vector<LiteFile> mLite;        // 按 maxSep 升序（点查用）
+    std::vector<uint32_t> mLiteCumBlocks; // 前缀和（按数据块加权抽样）
+    bool                  mLiteOpen = false;
+    std::mutex            mLiteIndexMutex;   // 保护 mLite 自身（只在 open/close 时写）
+    // index block 解压缓存: 一个文件的所有查询都要用同一份 index block, 缓存住就不用
+    // 每次都读盘 + 解压（扩圈时同一文件会被连续查几十次）
+    mutable std::mutex mLiteIdxCacheMutex;
+    mutable std::unordered_map<int, std::shared_ptr<const std::vector<uint8_t>>> mLiteIdxCache;
+    mutable std::deque<int> mLiteIdxOrder;
+    static constexpr size_t MAX_LITE_IDX_CACHE = 8;
+    // 小缓存: chunk 存在性 / 落点。lite 模式下 RTP 扩圈会反复问同一个区块,
+    // 命中缓存就不用再读盘（未命中的答案是廉价的, 所以也缓存）。
+    mutable std::mutex                         mLiteCacheMutex;
+    mutable std::unordered_map<uint64_t, int8_t> mLiteExistCache;   // key=(cx,cz,dim) → 1/0
+    mutable std::deque<uint64_t>               mLiteExistOrder;
+    static constexpr size_t MAX_LITE_EXIST_CACHE = 8192;
+
+    bool loadLiteIndexBlock(LiteFile const& f, std::vector<uint8_t>& out) const;
+    bool loadDataBlockAt(LiteFile const& f, uint64_t off, uint32_t size,
+                         std::vector<uint8_t>& out) const;
+    // 在一个文件里按 key 前缀定位并顺序回调该 chunk 的全部 subchunk（多块时自动续读）
+    template <typename Fn>
+    bool forEachChunkSubchunkLite(int cx, int cz, int dim, Fn&& fn);
+    static uint64_t liteKeyOf(int cx, int cz, int dim) {
+        return ((uint64_t)(uint32_t)cx << 32) | (uint32_t)(cz * 4 + (dim & 3));
+    }
 
     // 落点预计算表（buildLandings 填充; 完成后只读）
     std::vector<Landing> mLandings[3];        // 按 (cx, cz) 升序, 每维一张

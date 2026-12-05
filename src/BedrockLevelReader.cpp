@@ -1,4 +1,4 @@
-﻿#include "BedrockLevelReader.h"
+#include "BedrockLevelReader.h"
 #include <cstring>
 #include <sstream>
 #include <algorithm>
@@ -6,6 +6,8 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <cstdlib>
+#include <random>
 
 #include <zlib.h>
 
@@ -306,7 +308,9 @@ bool BedrockLevelReader::findInBlockPtr(const uint8_t* data, size_t size,
 // 索引（同 chunk 的 key 连续）, 空 chunk 只需一次二分; 多版本取后缀 u64 最大者。
 template <typename Fn>
 bool BedrockLevelReader::collectChunkSubchunks(int cx, int cz, int dim, Fn&& fn) {
-    if (!mOpened || mIndex.empty()) return false;
+    if (!mOpened) return false;
+    // 轻量模式（没有全量索引）: 走 leveldb 式的点查（index block 二分 → 读 1~2 个数据块）
+    if (mIndex.empty()) return forEachChunkSubchunkLite(cx, cz, dim, std::forward<Fn>(fn));
 
     const bool useDim = (dim != 0) || mOverworldKeyHasDim;
     const size_t plen = useDim ? 12 : 8;
@@ -559,6 +563,528 @@ void BedrockLevelReader::close() {
     mLandingsReady.store(false, std::memory_order_release);
     mOpened = false;
     mOverworldKeyHasDim = false;
+    {
+        std::lock_guard<std::mutex> lk(mLiteIndexMutex);
+        mLite.clear();
+        mLiteCumBlocks.clear();
+        mLiteOpen = false;
+    }
+    mKeyFormatKnown = false;
+    {
+        std::lock_guard<std::mutex> lk(mLiteCacheMutex);
+        mLiteExistCache.clear();
+        mLiteExistOrder.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(mLiteIdxCacheMutex);
+        mLiteIdxCache.clear();
+        mLiteIdxOrder.clear();
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 轻量模式: 只读 footer + index block, 点查时才读数据块
+// ══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+// 命名字典序比较（leveldb 的 bytewise comparator 语义）：返回 a<b / a==b / a>b
+inline int keyMemCmp(std::string const& a, uint8_t const* b, size_t blen) {
+    size_t const n = std::min(a.size(), blen);
+    int    const c = n ? std::memcmp(a.data(), b, n) : 0;
+    if (c != 0) return c;
+    if (a.size() == blen) return 0;
+    return a.size() < blen ? -1 : 1;
+}
+
+} // namespace
+
+// 读一个文件的 index block（解压后）。带一个很小的 LRU: 同一文件会被连续查很多次。
+bool BedrockLevelReader::loadLiteIndexBlock(LiteFile const& f, std::vector<uint8_t>& out) const {
+    out.clear();
+    if (f.fileIdx < 0 || (size_t)f.fileIdx >= mFiles.size()) return false;
+    {
+        std::lock_guard<std::mutex> lk(mLiteIdxCacheMutex);
+        auto it = mLiteIdxCache.find(f.fileIdx);
+        if (it != mLiteIdxCache.end()) {
+            out = *it->second;
+            return true;
+        }
+    }
+    LdbFile const& lf = mFiles[f.fileIdx];
+    if (!lf.handle) return false;
+    if (f.indexOff + f.indexSize + 5 > lf.fileSize) return false;
+    std::vector<uint8_t> raw((size_t)f.indexSize + 5);
+    {
+        std::lock_guard<std::mutex> ioLk(lf.ioMutex);
+        if (!readFullyAt(lf.handle, f.indexOff, raw.data(), raw.size())) return false;
+    }
+    if (!decompressBlock(raw.data(), f.indexSize, f.indexType, out)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mLiteIdxCacheMutex);
+        auto sp = std::make_shared<const std::vector<uint8_t>>(out);
+        mLiteIdxCache.emplace(f.fileIdx, std::move(sp));
+        mLiteIdxOrder.push_back(f.fileIdx);
+        while (mLiteIdxOrder.size() > MAX_LITE_IDX_CACHE) {
+            mLiteIdxCache.erase(mLiteIdxOrder.front());
+            mLiteIdxOrder.pop_front();
+        }
+    }
+    return true;
+}
+
+bool BedrockLevelReader::loadDataBlockAt(LiteFile const& f, uint64_t off, uint32_t size,
+                                         std::vector<uint8_t>& out) const {
+    out.clear();
+    if (f.fileIdx < 0 || (size_t)f.fileIdx >= mFiles.size()) return false;
+    LdbFile const& lf = mFiles[f.fileIdx];
+    if (!lf.handle) return false;
+    if (off + size + 5 > lf.fileSize) return false;
+    std::vector<uint8_t> raw((size_t)size + 5);
+    {
+        std::lock_guard<std::mutex> ioLk(lf.ioMutex);
+        if (!readFullyAt(lf.handle, off, raw.data(), raw.size())) return false;
+    }
+    return decompressBlock(raw.data(), size, raw[size], out);
+}
+
+namespace {
+
+// index block 的一条: separator key -> (data block 偏移, 长度)
+struct LiteIdxEntry {
+    std::string sep;
+    uint64_t    off{0};
+    uint32_t    size{0};
+};
+
+} // namespace
+
+// 在 lite 索引里按 key 前缀找出该 chunk 的全部 subchunk
+template <typename Fn>
+bool BedrockLevelReader::forEachChunkSubchunkLite(int cx, int cz, int dim, Fn&& fn) {
+    if (!mLiteOpen) return false;
+
+    auto le32 = [](uint8_t* p, int32_t v) {
+        p[0] = (uint8_t)(v & 0xFF);
+        p[1] = (uint8_t)((v >> 8) & 0xFF);
+        p[2] = (uint8_t)((v >> 16) & 0xFF);
+        p[3] = (uint8_t)((v >> 24) & 0xFF);
+    };
+
+    // 主世界 key 有两种格式（带/不带 dim 字段）。未探测到时两种都试一次。
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool useDim;
+        if (attempt == 0) {
+            useDim = (dim != 0) || mOverworldKeyHasDim;
+        } else {
+            if (dim != 0 || mKeyFormatKnown) break;   // 只可能是 14B
+            useDim = false;
+        }
+        uint8_t prefix[12] = {0};
+        le32(prefix, cx);
+        le32(prefix + 4, cz);
+        size_t plen = 8;
+        if (useDim) { le32(prefix + 8, dim); plen = 12; }
+
+        bool found = false;
+        // 按 maxSep 升序二分：第一个 maxSep >= prefix 的文件是最可能的宿主
+        size_t lo = 0, hi = mLite.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (keyMemCmp(mLite[mid].maxSep, prefix, plen) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        // 候选: lo 与 lo-1（文件区间不重叠, 但 separator 是"缩短"过的 key, 允许偏差一个文件）。
+        // 两个都查（不提前 break）: 同一 chunk 的 subchunk 理论上可能被写到两个文件里
+        // （L0 重叠 / 紧挨着的两次 flush），只查一个会漏掉半个 chunk → 落点算错。
+        for (int ci = 0; ci < 2; ci++) {
+            int const fi = (int)lo - ci;
+            if (fi < 0 || fi >= (int)mLite.size()) continue;
+            LiteFile const& f = mLite[(size_t)fi];
+
+            std::vector<uint8_t> idxBlock;
+            if (!loadLiteIndexBlock(f, idxBlock)) continue;
+            std::vector<LiteIdxEntry> entries;
+            forEachEntryInBlock(idxBlock.data(), idxBlock.size(),
+                                [&](std::string const& k, const uint8_t* vp, size_t vl) {
+                                    const uint8_t* p   = vp;
+                                    const uint8_t* end = vp + vl;
+                                    uint64_t off = 0, size = 0;
+                                    if (!getVarint(p, end, off)) return;
+                                    if (!getVarint(p, end, size)) return;
+                                    entries.push_back(LiteIdxEntry{k, off, (uint32_t)size});
+                                });
+            if (entries.empty()) continue;
+
+            // 第一个 sep >= prefix 的条目
+            size_t e = 0;
+            while (e < entries.size() && keyMemCmp(entries[e].sep, prefix, plen) < 0) e++;
+            if (e >= entries.size()) continue;   // 本文件里都比 prefix 小
+
+            std::vector<uint8_t> blk;
+            for (int blockStep = 0; blockStep < 6 && e + (size_t)blockStep < entries.size(); blockStep++) {
+                LiteIdxEntry const& ent = entries[e + (size_t)blockStep];
+                if (ent.size == 0) break;
+                if (!loadDataBlockAt(f, ent.off, ent.size, blk)) break;
+
+                bool lastStillMatches = false;
+                std::string lastKey;
+                forEachEntryInBlock(blk.data(), blk.size(),
+                                    [&](std::string const& k, const uint8_t* vp, size_t vl) {
+                                        lastKey.assign(k.data(), k.size());
+                                        uint8_t const stdLen = subchunkStdKeyLen((const uint8_t*)k.data(), k.size());
+                                        if (!stdLen) return;
+                                        if ((size_t)stdLen < plen) return;
+                                        if (std::memcmp(k.data(), prefix, plen) != 0) return;
+                                        lastStillMatches = true;
+                                        found            = true;
+                                        fn((int8_t)k[plen + 1], vp, vl);
+                                    });
+                // 本块的 key 若还停在这个 chunk 上, 说明这个 chunk 的 subchunk 跨到下一块了
+                bool const keyTailMatches = lastKey.size() >= plen + 1
+                                         && std::memcmp(lastKey.data(), prefix, plen) == 0;
+                if (!keyTailMatches) break;
+                (void)lastStillMatches;
+            }
+        }
+        if (found) {
+            if (dim == 0 && !mKeyFormatKnown) {
+                mOverworldKeyHasDim = useDim;
+                mKeyFormatKnown     = true;
+            }
+            return true;
+        }
+        if (dim == 0 && !mKeyFormatKnown) {
+            // 这次没命中也不能断定格式, 但另一种格式已经试过了 → 记下来免得每次都试两遍
+            if (attempt == 1) mKeyFormatKnown = true;   // 保持 mOverworldKeyHasDim = false 的判断
+        }
+    }
+    return false;
+}
+
+// 建轻量索引：每个 .ldb 只读 footer + index block（几 KB），不遍历数据块
+bool BedrockLevelReader::openLite() {
+    if (mLiteOpen) return true;
+    mIndex.clear();
+    mBlocks.clear();
+    mBlockCache.clear();
+    mBlockCacheOrder.clear();
+    mStats = ScanStats{};
+    for (auto& t : mLandings) t.clear();
+    mLandingsReady.store(false, std::memory_order_release);
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(mDbPath, ec)) return false;
+
+    struct FileNum {
+        uint64_t     num;
+        std::wstring name;
+    };
+    std::vector<FileNum> files;
+    for (auto& entry : fs::directory_iterator(mDbPath, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+        auto ext = entry.path().extension().wstring();
+        for (auto& c : ext) c = (wchar_t)towlower(c);
+        if (ext != L".ldb") continue;
+        auto stem = entry.path().stem().wstring();
+        if (stem.empty()) continue;
+        try {
+            uint64_t num = std::stoull(stem);
+            files.push_back({num, entry.path().wstring()});
+        } catch (...) {}
+    }
+    if (files.empty()) return false;
+    std::sort(files.begin(), files.end(),
+              [](FileNum const& a, FileNum const& b) { return a.num > b.num; });
+
+    mFiles.resize(files.size());
+    mStats.filesTotal = files.size();
+
+    std::vector<LiteFile> lite;
+    lite.reserve(files.size());
+    for (size_t i = 0; i < files.size(); i++) {
+        if (cancelled()) { close(); return false; }
+        mFiles[i].handle   = openLdbFile(files[i].name);
+        mFiles[i].fileSize = 0;
+        if (!mFiles[i].handle) continue;
+#ifdef _WIN32
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx((HANDLE)mFiles[i].handle, &sz)) mFiles[i].fileSize = (uint64_t)sz.QuadPart;
+#endif
+        if (mFiles[i].fileSize < 48) continue;
+
+        uint8_t footer[48];
+        if (!readFullyAt(mFiles[i].handle, mFiles[i].fileSize - 48, footer, 48)) continue;
+        uint64_t magic;
+        std::memcpy(&magic, footer + 40, 8);
+        if (magic != kTableMagic) continue;
+
+        uint8_t const* fp   = footer;
+        uint8_t const* fend = footer + 40;
+        uint64_t miOff = 0, miSize = 0, idxOff = 0, idxSize = 0;
+        if (!getVarint(fp, fend, miOff)) continue;
+        if (!getVarint(fp, fend, miSize)) continue;
+        if (!getVarint(fp, fend, idxOff)) continue;
+        if (!getVarint(fp, fend, idxSize)) continue;
+        if (idxOff + idxSize + 5 > mFiles[i].fileSize) continue;
+
+        LiteFile lf;
+        lf.fileIdx   = (int)i;
+        lf.indexOff  = idxOff;
+        lf.indexSize = (uint32_t)idxSize;
+
+        std::vector<uint8_t> raw((size_t)idxSize + 5);
+        if (!readFullyAt(mFiles[i].handle, idxOff, raw.data(), raw.size())) continue;
+        lf.indexType = raw[idxSize];
+        if (lf.indexType < 8) mStats.typeHist[lf.indexType]++;
+
+        std::vector<uint8_t> idxBlock;
+        if (!decompressBlock(raw.data(), (size_t)idxSize, lf.indexType, idxBlock)) {
+            mStats.decompFail++;
+            continue;
+        }
+        std::string firstSep, lastSep;
+        uint32_t    cnt = 0;
+        forEachEntryInBlock(idxBlock.data(), idxBlock.size(),
+                            [&](std::string const& k, const uint8_t*, size_t) {
+                                if (cnt == 0) firstSep = k;
+                                lastSep = k;
+                                cnt++;
+                            });
+        if (cnt == 0) continue;
+        lf.minSep     = std::move(firstSep);
+        lf.maxSep     = std::move(lastSep);
+        lf.blockCount = cnt;
+        lite.push_back(std::move(lf));
+        mStats.filesParsed++;
+    }
+    if (lite.empty()) {
+        close();
+        return false;
+    }
+
+    // 按 maxSep 升序（点查二分用）
+    std::sort(lite.begin(), lite.end(), [](LiteFile const& a, LiteFile const& b) {
+        if (a.maxSep != b.maxSep) return a.maxSep < b.maxSep;
+        return a.fileIdx < b.fileIdx;
+    });
+
+    // key 格式探测：读最新文件的第一个数据块, 看 subchunk key 长度
+    // （10B = 不带 dim, 14B = 带 dim）。读不到就留待第一次查询时确定。
+    if (!lite.empty()) {
+        LiteFile const& f = lite.back();
+        if (f.blockCount > 0) {
+            std::vector<uint8_t> idxBlock, blk;
+            if (loadLiteIndexBlock(f, idxBlock)) {
+                uint64_t off = 0, size = 0;
+                bool     got = false;
+                forEachEntryInBlock(idxBlock.data(), idxBlock.size(),
+                                    [&](std::string const&, const uint8_t* vp, size_t vl) {
+                                        if (got) return;
+                                        const uint8_t* p   = vp;
+                                        const uint8_t* end = vp + vl;
+                                        if (!getVarint(p, end, off)) return;
+                                        if (!getVarint(p, end, size)) return;
+                                        got = true;
+                                    });
+                if (got && size > 0 && loadDataBlockAt(f, off, (uint32_t)size, blk)) {
+                    forEachEntryInBlock(blk.data(), blk.size(),
+                                        [&](std::string const& k, const uint8_t*, size_t) {
+                                            if (mKeyFormatKnown) return;
+                                            if (!subchunkStdKeyLen((const uint8_t*)k.data(), k.size())) return;
+                                            if (k.size() >= 14 && (int32_t)rdLE32((const uint8_t*)k.data() + 8) == 0) {
+                                                mOverworldKeyHasDim = true;
+                                                mKeyFormatKnown     = true;
+                                            } else if (k.size() == 10) {
+                                                mOverworldKeyHasDim = false;
+                                                mKeyFormatKnown     = true;
+                                            }
+                                        });
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mLiteIndexMutex);
+        mLite = std::move(lite);
+        mLiteCumBlocks.clear();
+        mLiteCumBlocks.reserve(mLite.size());
+        uint64_t acc = 0;
+        for (auto const& f : mLite) {
+            acc += f.blockCount;
+            mLiteCumBlocks.push_back((uint32_t)acc);
+        }
+        mLiteOpen = true;
+    }
+    mOpened = true;
+    return true;
+}
+
+// 随机抽一个"存档里确实有 subchunk"的 chunk：按数据块加权（偏向玩家真去过的地方）
+bool BedrockLevelReader::sampleChunk(int dim, uint64_t seed, int& cx, int& cz) {
+    if (!mLiteOpen) return false;
+    if (mStats.filesTotal == 0) return false;
+
+    std::mt19937_64 rng(seed ? seed : 0x9E3779B97F4A7C15ull);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        // 只在锁内挑"哪个文件的第几个数据块", 只拷那一个文件描述（不拷整张表）
+        uint32_t target = 0, nth = 0;
+        LiteFile f;
+        {
+            std::lock_guard<std::mutex> lk(mLiteIndexMutex);
+            if (mLite.empty() || mLiteCumBlocks.empty()) return false;
+            uint32_t const totalBlocks = mLiteCumBlocks.back();
+            if (totalBlocks == 0) return false;
+            target = (uint32_t)(rng() % totalBlocks);
+            size_t fi = 0;
+            while (fi + 1 < mLiteCumBlocks.size() && mLiteCumBlocks[fi] <= target) fi++;
+            uint32_t const base = (fi == 0) ? 0 : mLiteCumBlocks[fi - 1];
+            nth = target - base;   // 本文件内的第几个数据块
+            f   = mLite[fi];
+        }
+
+        std::vector<uint8_t> idxBlock, blk;
+        if (!loadLiteIndexBlock(f, idxBlock)) continue;
+
+        uint64_t off = 0, size = 0;
+        uint32_t cur = 0;
+        bool     ok  = false;
+        forEachEntryInBlock(idxBlock.data(), idxBlock.size(),
+                            [&](std::string const&, const uint8_t* vp, size_t vl) {
+                                if (ok || cur > nth) return;
+                                const uint8_t* p   = vp;
+                                const uint8_t* end = vp + vl;
+                                uint64_t       o = 0, s = 0;
+                                if (!getVarint(p, end, o)) return;
+                                if (!getVarint(p, end, s)) return;
+                                if (cur == nth) {
+                                    off = o;
+                                    size = s;
+                                    ok  = true;
+                                }
+                                cur++;
+                            });
+        if (!ok || size == 0) continue;
+        if (!loadDataBlockAt(f, off, (uint32_t)size, blk)) continue;
+
+        // 收集本块里属于该维度的 subchunk key 的 chunk 坐标, 随机取一个
+        std::vector<std::pair<int32_t, int32_t>> cands;
+        cands.reserve(64);
+        forEachEntryInBlock(blk.data(), blk.size(),
+                            [&](std::string const& k, const uint8_t*, size_t) {
+                                uint8_t const stdLen = subchunkStdKeyLen((const uint8_t*)k.data(), k.size());
+                                if (!stdLen) return;
+                                if (stdLen == 14) {
+                                    if ((int32_t)rdLE32((const uint8_t*)k.data() + 8) != dim) return;
+                                } else if (dim != 0) {
+                                    return;   // 10B key 只可能是主世界
+                                }
+                                if (!mKeyFormatKnown && dim == 0) {
+                                    mOverworldKeyHasDim = (stdLen == 14);
+                                    mKeyFormatKnown     = true;
+                                }
+                                cands.push_back({(int32_t)rdLE32((const uint8_t*)k.data()),
+                                                 (int32_t)rdLE32((const uint8_t*)k.data() + 4)});
+                            });
+        if (cands.empty()) continue;
+        auto const& pick = cands[rng() % cands.size()];
+        cx = pick.first;
+        cz = pick.second;
+        return true;
+    }
+    return false;
+}
+
+// 该 chunk 在存档里是否存在（带小缓存）
+bool BedrockLevelReader::hasChunk(int cx, int cz, int dim) {
+    uint64_t const key = liteKeyOf(cx, cz, dim);
+    {
+        std::lock_guard<std::mutex> lk(mLiteCacheMutex);
+        auto it = mLiteExistCache.find(key);
+        if (it != mLiteExistCache.end()) return it->second != 0;
+    }
+    bool const exists = forEachChunkSubchunkLite(cx, cz, dim, [](int8_t, const uint8_t*, size_t) {});
+    {
+        std::lock_guard<std::mutex> lk(mLiteCacheMutex);
+        mLiteExistCache.emplace(key, (int8_t)(exists ? 1 : 0));
+        mLiteExistOrder.push_back(key);
+        while (mLiteExistOrder.size() > MAX_LITE_EXIST_CACHE) {
+            mLiteExistCache.erase(mLiteExistOrder.front());
+            mLiteExistOrder.pop_front();
+        }
+    }
+    return exists;
+}
+
+// 单 chunk 落点（点查）: 与 buildLandings 的逐列规则完全一致, 只是范围收窄到一块
+bool BedrockLevelReader::landingForChunk(int cx, int cz, int dim,
+                                         std::unordered_set<std::string> const& dangerShort,
+                                         Landing& out) {
+    out = Landing{};
+    out.cx = cx;
+    out.cz = cz;
+    if (!mLiteOpen) return false;
+
+    // 收集本 chunk 的全部 subchunk 探测结果（数据块内指针, 必须先拷出来）
+    struct SubProbe {
+        int      idx;
+        ColProbe cols[256];
+    };
+    std::vector<SubProbe> subs;
+    subs.reserve(24);
+    forEachChunkSubchunkLite(cx, cz, dim, [&](int8_t subIdx, const uint8_t* data, size_t size) {
+        SubProbe sp;
+        sp.idx = (int)subIdx;
+        decodeSubchunkColumns(data, size, dangerShort, sp.cols);
+        subs.push_back(sp);
+    });
+    if (subs.empty()) return false;
+
+    std::sort(subs.begin(), subs.end(), [](SubProbe const& a, SubProbe const& b) { return a.idx > b.idx; });
+
+    uint8_t  resolved[256] = {0};
+    int16_t  finalY[256]   = {0};
+    uint16_t carried[256]  = {0};
+    int      remaining     = 256;
+    for (auto const& sp : subs) {
+        int const base = sp.idx * 16;
+        for (int c = 0; c < 256 && remaining > 0; c++) {
+            if (resolved[c]) continue;
+            ColProbe const& pr = sp.cols[c];
+            if (pr.topSolidY >= 0) {
+                uint32_t const wd = (uint32_t)carried[c] + pr.waterAbove;
+                finalY[c]         = (int16_t)(base + pr.topSolidY);
+                resolved[c]       = (pr.verdict == 1 && wd <= 1) ? 1 : 2;
+                remaining--;
+            } else {
+                uint32_t const sum = (uint32_t)carried[c] + pr.waterAbove;
+                carried[c]         = (uint16_t)std::min<uint32_t>(sum, 65535u);
+            }
+        }
+        if (remaining == 0) break;
+    }
+
+    int bestCol = -1, bestDist = INT_MAX;
+    for (int lx = 0; lx < 16; lx++) {
+        for (int lz = 0; lz < 16; lz++) {
+            int const c = lx * 16 + lz;
+            if (resolved[c] != 1) continue;
+            int const dist = std::abs(lx - 8) + std::abs(lz - 8);
+            if (dist < bestDist) { bestDist = dist; bestCol = c; }
+        }
+    }
+    if (bestCol < 0) {
+        out.state = LAND_NO_SAFE;
+        return true;   // 有数据但没安全列
+    }
+    out.state = LAND_SAFE;
+    out.y     = (int32_t)finalY[bestCol] + 1;
+    out.lx    = (int8_t)(bestCol / 16);
+    out.lz    = (int8_t)(bestCol % 16);
+    return true;
 }
 
 // 诊断信息

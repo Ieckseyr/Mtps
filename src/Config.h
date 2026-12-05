@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "DataTypes.h"
 #include <nlohmann/json.hpp>
@@ -90,6 +90,8 @@ public:
     bool        randomPreferKnown() const { return mRandomPreferKnown; }
     // 落点表（预计算）: 关掉就完全不扫存档, RTP 只走内存/生成路径
     bool        landingPrecomputeEnabled() const { return mLandPrecomputeEnabled; }
+    // 轻量模式（默认）: 只建文件级索引, 落点按需点算; false = 老的全量索引 + 整表预计算
+    bool        landingPrecomputeLite() const { return mLandPrecomputeLite; }
     // 预计算落点上限（chunk 数; 0 = 不限制）: 大存档用来限制扫描量与内存（每 chunk 约 16 字节）
     int         landingPrecomputeMax() const { return mLandPrecomputeMax; }
     std::vector<std::string> const& dangerBlocks() const;
@@ -231,18 +233,19 @@ private:
     bool mRandomEnabled{true};
     int  mRandomCooldown{120};
     int  mRandomMaxAttempts{50};
-    bool mRandomDebug{true};
+    bool mRandomDebug{false};   // 随机传送详细流程日志: 默认关（热路径上的日志也是开销）
     bool mRandomPreferKnown{false};
     bool mLandPrecomputeEnabled{true};
-    int  mLandPrecomputeMax{0};
+    bool mLandPrecomputeLite{true};   // 默认轻量索引（不扫数据块）; false = 全量索引 + 整表
+    int  mLandPrecomputeMax{10};      // 预计算落点上限（默认 10 个）
     bool mBiomeEnabled{true};
     std::string mBiomeSource{"cubiomes"};
     int  mBiomeSampleY{15};
     std::vector<std::string> mBiomeExclude;
     int  mBiomeNeighborRadius{2};
     bool mPoolEnabled{true};
-    int  mPoolLoadedTarget{1000};
-    int  mPoolUnloadedTarget{3000};
+    int  mPoolLoadedTarget{10};
+    int  mPoolUnloadedTarget{10};
     int  mPoolBucketSize{512};
     int  mPoolHitRadius{500};
     int  mPoolMinSeparation{64};
@@ -251,7 +254,7 @@ private:
     double mPoolReplaceRatio{0.5};
     bool mPoolRebuildOnRadiusChange{true};
     std::string mPoolFile{"landingpool.bin"};
-    bool mWarmEnabled{true};
+    bool mWarmEnabled{false};
     int  mWarmIntervalSeconds{30};
     int  mWarmStartDelaySeconds{90};
     int  mWarmKeepResident{4};

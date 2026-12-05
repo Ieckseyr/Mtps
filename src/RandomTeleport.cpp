@@ -1,4 +1,4 @@
-﻿// RandomTeleport.cpp - 随机传送（四级数据源 + 引擎 TickingArea 兜底版）
+// RandomTeleport.cpp - 随机传送（四级数据源 + 引擎 TickingArea 兜底版）
 // 会话状态机: 随机选点 → 判定落点 chunk（内存 → 落点预计算表 → 存档直读 → tickingarea 生成）
 // → 整 chunk 无安全列则按 chunk 粒度扩圈(1~24) → 全失败换点重来(最多 6 次) → 仍失败退款。
 // 演进过程与各数据源的取舍见 README「随机传送怎么找安全落点」。
@@ -7,6 +7,7 @@
 #include "BiomeSampler.h"
 #include "Config.h"
 #include "Economy.h"
+#include "LandingPoolService.h"
 #include "PoolWarmer.h"
 #include "PreLandingPool.h"
 #include "TpUtil.h"
@@ -100,8 +101,7 @@ char const* chunkStateName(ChunkState st) {
         case ChunkState::DecorationPostProcessing:    return "DecorPostProc";
         case ChunkState::DecorationPostProcessed:     return "DecorPostProcDone";
         case ChunkState::CheckingForReplacementData:  return "CheckReplace";
-        case ChunkState::NeighborAwareUpgradeNeeded: return "NeighborUpgradeNeeded";
-        case ChunkState::NeighborAwareUpgrading:     return "NeighborUpgrading";
+        // 26.51: ChunkState 移除 NeighborAwareUpgradeNeeded/Upgrading(拆到 NeighborAwareBlockUpdateType)
         case ChunkState::NeedsLighting:              return "NeedsLighting";
         case ChunkState::Lighting:                    return "Lighting";
         case ChunkState::LightingFinished:           return "LightingDone";
@@ -168,6 +168,12 @@ struct RandomTeleport::Session {
     int         poolX{0}, poolZ{0};  // 池里的点本身（回写状态用；可能被抖动过）
     int         poolTier{0};         // kPlTierLoaded / kPlTierUnloaded
 
+    // 这个落点是"存档里确认过的"（落点表 / 存档直读）—— 方块数据已经在盘上,
+    // 所以传送不需要等区块先进内存（见 finishTeleport）。这一条把"明明有存档数据却被拒"
+    // 的那类失败彻底去掉了: 以前要等 chunk 达到 Loaded（含光照）才肯传, 而没光照的存档
+    // 可能永远等不到。
+    bool        landingFromSave{false};
+
     // 落点缓存：等"周围区块加载完"的这段（最多 40 拍）里，每 tick 重扫同一个区块是纯浪费 ——
     // 一次内存全列扫描约 1ms，实测 12 拍就是 12ms 的额外 MSPT。缓存住上次扫到的落点，
     // 只在新落点/超过 10 拍时才真正重扫（地形在这几百毫秒里不会变）。
@@ -207,6 +213,8 @@ struct RandomTeleport::Session {
     int         areaCX{0}, areaCZ{0};  // 中心（方块坐标）
     int         areaRadius{0};          // 半径（区块）
     bool        areaValid{false};
+    int         areaRetryAtTick{0};     // 登记失败后, 到这一 tick 才允许再试
+    bool        areaWarned{false};      // 登记失败只提示一次
     int         landingHolds{0};       // 落点周围还没加载完而被推迟传送的次数
     // 传送成功后不立刻撤区域: 宽限期交给 GraceArea 队列处理（见 cleanupSessionArea）
     bool        keepAreaAfterTeleport{false};
@@ -238,6 +246,19 @@ static std::mt19937_64& rng() { static std::mt19937_64 r{std::random_device{}()}
 // 确保会话的常加载区域覆盖 (blockX, blockZ) 为中心、radiusChunks 为半径的圆
 // 区域名每次换区都带新序号 → 撤旧建新（同 tick）不会名字冲突
 void RandomTeleport::ensureTickingArea(Session& s, Level& level, int blockX, int blockZ, int radiusChunks) {
+    // 建不出来（命令后端也不可用 / 区域数量到上限）就把整段跳过: 生成路径没了, 只剩
+    // "落点区块自己进内存就传"这一条; 传送会退化成"区块就绪即放行"。
+    if (!rtpAreaAvailable()) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            RTP_DBG("[RTP][区域] 常加载区域不可用（命令后端失败）→ 未生成的落点无法等出来");
+        }
+        return;
+    }
+    // 登记失败（比如到区域数量上限）时不要每 tick 重试一次 —— 那会变成每秒 20 条命令。
+    // 隔 RTP_AREA_RETRY_TICKS 再试, 期间照常等区块。
+    if (s.areaRetryAtTick > mTickCounter) return;
     // 现有区域盖得住这个位置就什么都不做。以前这里按"方块坐标完全相同"判断，落点差 1 格就
     // 重新登记：先撤旧区域，覆盖这些区块的引用立刻没了，引擎当场把刚生成好的区块卸掉（实测
     // 日志里 状态=Loaded 隔一拍变 Unloaded），新区域又让它从头加载，卡在 StructPostProcDone
@@ -277,8 +298,14 @@ void RandomTeleport::ensureTickingArea(Session& s, Level& level, int blockX, int
         // 登记失败: 保留旧区域与它的名字（别把已有的引用丢掉, 那正好会卸掉区块）
         s.areaName  = hadOld ? oldName : std::string{};
         s.areaValid = hadOld;
-        rtpLogger().warn("[RTP] 常加载区域登记失败(status={}): 中心 ({}, {}) r={} 区块 dim={}"
-                         "（本次传送可能超时）", (int)st, blockX, blockZ, radiusChunks, s.dimid);
+        // 隔一会儿再试, 别每 tick 都发一条命令; 只提示一次, 免得日志刷屏
+        s.areaRetryAtTick = mTickCounter + RTP_AREA_RETRY_TICKS;
+        if (!s.areaWarned) {
+            s.areaWarned = true;
+            rtpLogger().warn("[RTP] 常加载区域登记失败(status={}): 中心 ({}, {}) r={} 区块 dim={}"
+                             "（{} tick 后重试; 期间区块就绪即放行, 不影响传送）",
+                             (int)st, blockX, blockZ, radiusChunks, s.dimid, RTP_AREA_RETRY_TICKS);
+        }
     }
 }
 
@@ -499,6 +526,7 @@ void RandomTeleport::pickNewTarget(Session& s) {
     s.expandIdx    = 0;
     s.landingHolds = 0;
     s.haveCachedPos = false;   // 换了目标 → 上次缓存的落点作废
+    s.landingFromSave = false;   // 新的随机点不一定在存档里, 由 PROBE 重新判定
 }
 
 // 从预落点池抽一个候选点当落点：已加载类是落点表来的已知安全点（只需载入区块），
@@ -529,11 +557,12 @@ bool RandomTeleport::tryPoolLanding(Session& s) {
         return false;
     }
 
-    s.poolHit    = true;
-    s.poolProbed = false;
-    s.poolX      = pick.x;
-    s.poolZ      = pick.z;
-    s.poolTier   = pick.tier;
+    s.poolHit         = true;
+    s.poolProbed      = false;
+    s.poolX           = pick.x;
+    s.poolZ           = pick.z;
+    s.poolTier        = pick.tier;
+    s.landingFromSave = (pick.tier == kPlTierLoaded);   // 已加载类来自存档 = 有盘上数据
     s.randomX    = pick.targetX;
     s.randomZ    = pick.targetZ;
     s.triedTargets.push_back({s.randomX, s.randomZ});
@@ -555,12 +584,44 @@ bool RandomTeleport::tryPoolLanding(Session& s) {
     return true;
 }
 
-// 从存档落点表里抽一个"圆盘半径内、且已有安全落点"的已生成 chunk 当落点。
+// 从存档里抽一个"圆盘半径内、且确实有存档数据"的 chunk 当落点。
 // 这类区块地形早就生成好了（甚至已在内存里）, 省掉整段"等它生成"的开销。
+// lite 模式（默认）: 抽一个小块再点算落点; full 模式: 查整张落点表。
 bool RandomTeleport::tryKnownLanding(Session& s) {
+    auto& arch = ArchiveScanner::getInstance();
+    if (arch.liteMode()) {
+        // lite: 抽样若干小块, 取第一个落在半径内、点算后确实有安全列的
+        uint64_t seed = rng()();
+        int const r2  = s.radius * s.radius;
+        for (int t = 0; t < 24; t++) {
+            int cx = 0, cz = 0;
+            if (!arch.sampleChunkCoords(s.dimid, seed + (uint64_t)t * 0xBF58476D1CE4E5B9ull, cx, cz)) break;
+            int const bx = cx * 16 + 8, bz = cz * 16 + 8;
+            int64_t const dx = (int64_t)bx - (int64_t)s.originX;
+            int64_t const dz = (int64_t)bz - (int64_t)s.originZ;
+            if (dx * dx + dz * dz > r2) continue;
+            BedrockLevelReader::Landing ld{};
+            if (!arch.computeLanding(cx, cz, s.dimid, ld)) continue;
+            if (ld.state != BedrockLevelReader::LAND_SAFE) continue;
+            s.randomX = ld.cx * 16 + (ld.lx >= 0 && ld.lx < 16 ? ld.lx : 8);
+            s.randomZ = ld.cz * 16 + (ld.lz >= 0 && ld.lz < 16 ? ld.lz : 8);
+            s.triedTargets.push_back({s.randomX, s.randomZ});
+            RTP_DBG("[RTP][落点] #{} ({}, {}) 取自存档点算落点 chunk({},{}) y={}（已生成, 不用等地形生成）",
+                    s.triedTargets.size(), s.randomX, s.randomZ, ld.cx, ld.cz, ld.y);
+            s.state           = Session::PROBE;
+            s.chunkWait       = 0;
+            s.expandRing      = 0;
+            s.expandIdx       = 0;
+            s.landingHolds    = 0;
+            s.haveCachedPos   = false;
+            s.landingFromSave = true;   // 从存档点算出来的落点: 有盘上数据, 不用等区块载入
+            return true;
+        }
+        return false;
+    }
+
     BedrockLevelReader::Landing ld{};
-    if (!ArchiveScanner::getInstance().pickSafeLandingInRange(
-            (int)s.originX, (int)s.originZ, s.radius, s.dimid, rng()(), ld)) {
+    if (!arch.pickSafeLandingInRange((int)s.originX, (int)s.originZ, s.radius, s.dimid, rng()(), ld)) {
         return false;
     }
     s.randomX = ld.cx * 16 + (ld.lx >= 0 && ld.lx < 16 ? ld.lx : 8);
@@ -574,6 +635,7 @@ bool RandomTeleport::tryKnownLanding(Session& s) {
     s.expandIdx    = 0;
     s.landingHolds = 0;
     s.haveCachedPos = false;   // 换了目标 → 上次缓存的落点作废
+    s.landingFromSave = true;    // 落点表来的: 有盘上数据
     return true;
 }
 
@@ -618,12 +680,21 @@ void RandomTeleport::finishTeleport(Session& s, Player& p, bool success, SafePos
             auto dim = level->getDimension((::DimensionType)pos->dimid).lock();
             int const bx = (int)std::floor(pos->x);
             int const bz = (int)std::floor(pos->z);
-            bool const chunkOk = dim && areaCoversLanding(s, *pos) && isChunkReady(*dim, bx, bz);
+            // 硬条件①: 落点区块已经在内存里就绪（方块数据可用）。
+            // 硬条件②（取代"必须等内存就绪"）: 落点是**存档里确认过的** —— 方块数据就在盘上,
+            //   玩家传过去引擎自己会把区块载入（vanilla /tp 到远处的已生成区块就是这个行为）。
+            //   这条把"存档没有光照数据 → 区块永远到不了 Loaded → 落点被拒"彻底修掉。
+            bool const chunkOk    = dim && isChunkReady(*dim, bx, bz);
+            bool const saveBacked = s.landingFromSave;
+            // 周围 (2r+1)^2 区块的软条件只在"手上有常加载区域"时才有意义（否则纯等）;
+            // 常加载区域 API 解析不到（部分 LL 版本不导出 _addArea）时直接跳过这一条。
             bool const aroundOk = chunkOk
                 && s.areaValid && findRtpArea(*level, s.areaDim, s.areaName) != nullptr
                 && landingNeighborhoodReady(*dim, bx, bz, RTP_WAIT_AREA_RADIUS_CHUNKS);
             int const holdLimit = Config::getInstance().landingHoldTicks();
-            if (!chunkOk || (!aroundOk && s.landingHolds < holdLimit)) {
+            bool const needWait = (!chunkOk && !saveBacked)
+                               || (chunkOk && s.areaValid && !aroundOk && s.landingHolds < holdLimit);
+            if (needWait) {
                 // 换落点了才把等待计数清零; 同一落点继续累加（LOAD_CHUNK 的超时要能按期触发,
                 // 否则一个卡住的落点会一路拖到会话总超时）
                 bool const sameLanding = (s.randomX == bx && s.randomZ == bz);
@@ -669,7 +740,7 @@ void RandomTeleport::finishTeleport(Session& s, Player& p, bool success, SafePos
             // 撤到新区域生效之间有一拍左右没有任何引用, 引擎正好可以卸掉刚加载的区块,
             // 客户端就会收到"区块没了"（表现为一片空白）。所以旧的留着, 之后再一起撤。
             bool const covered = areaCoversLanding(s, *pos) && s.areaRadius >= RTP_GRACE_AREA_RADIUS_CHUNKS;
-            if (!covered) {
+            if (!covered && rtpAreaAvailable()) {
                 std::string const gname = makeAreaName(s.playerName);
                 if (addRtpArea(*level, s.dimid, gname, bx, bz, RTP_GRACE_AREA_RADIUS_CHUNKS)
                     == ::AddTickingAreaStatus::Success) {
@@ -713,6 +784,17 @@ void RandomTeleport::finishTeleport(Session& s, Player& p, bool success, SafePos
             pool.markInvalid(s.dimid, s.poolX, s.poolZ);
             RTP_DBG("[RTP][预落点池] 池点 ({},{}) {} → 标记失效（后台补齐会补新点）", s.poolX,
                     s.poolZ, success ? "所在 chunk 无安全列" : "本次会话失败");
+        }
+    }
+    // ── 静默补货 ────────────────────────────────────────────────────────────
+    // 这次传送用掉的池点直接从池里摘掉（连续传送就不会反复落在同一处）, 由后台线程补一个新点
+    // 进来。主线程这里只做一次 O(n) 查找 + 计数器自增, 不读盘、不算落点 —— 玩家从不为此等待。
+    if (s.poolHit) {
+        int tier = -1;
+        if (PreLandingPool::getInstance().consumePoint(s.dimid, s.poolX, s.poolZ, tier)) {
+            requestPoolReplenish(s.dimid);
+            RTP_DBG("[RTP][预落点池] 已消费池点 ({},{})（{}）, 已请求后台静默补货", s.poolX, s.poolZ,
+                    tier == kPlTierLoaded ? "已加载类" : "未加载类");
         }
     }
     if (success && pos) {
@@ -761,6 +843,9 @@ RandomTeleport::StepResult RandomTeleport::stepProbe(Session& s, Level& level, P
                                        s.dangerSet, s.dangerShortSet, pos, reason, cheap, &src);
     // 池点已经过判定 → 允许在收尾时回写"失效"（池的自愈靠它）
     if (s.poolHit) s.poolProbed = true;
+    // 存档里确认过的落点（落点表 / 存档直读）: 方块数据已经在盘上, 传送不必等它进内存
+    s.landingFromSave = (verdict == ChunkVerdict::Safe)
+                     && (src == ChunkSource::Table || src == ChunkSource::Archive);
     switch (verdict) {
         case ChunkVerdict::Safe:
             if (src == ChunkSource::Memory)       s.statMemScan++;
@@ -883,6 +968,7 @@ RandomTeleport::StepResult RandomTeleport::stepScanChunk(Session& s, Level& leve
                 cx, cz, blockXOf(pos.x), (int)pos.y, blockXOf(pos.z),
                 src == ChunkSource::Memory ? "内存(实时)" :
                 src == ChunkSource::Table  ? "存档落点表(已复核)" : "存档直读");
+        s.landingFromSave = (src == ChunkSource::Table || src == ChunkSource::Archive);
         finishTeleport(s, p, true, &pos);
         return StepResult::Done;
     }
@@ -904,10 +990,10 @@ RandomTeleport::StepResult RandomTeleport::stepExpand(Session& s, Level& level, 
     // 未命中的来源拆分（诊断: 区分"这片是大洋"和"这片压根没生成"）
     int memMiss = 0, tableMiss = 0, noDataMiss = 0;
 
-    // 存档里这一维度一个区块都没有（全新世界 / 表还没就绪）: 区外全是"无数据",
-    // 扫完几十圈也只是白跑, 直接按"圈耗尽"处理。
+    // 存档里这一维度一个区块都没有（全新世界）: 区外全是"无数据", 扫完几十圈也只是白跑,
+    // 直接按"圈耗尽"处理。（lite 模式没有整表, 用抽样回答"这个维度到底有没有数据"）
     auto& arch = ArchiveScanner::getInstance();
-    bool const archiveEmpty = arch.landingsReady() && arch.landingCountForDim(s.dimid) == 0;
+    bool const archiveEmpty = arch.ready() && !arch.dimHasData(s.dimid);
     bool const inAreaRing    = s.areaValid && s.expandRing <= s.areaRadius;
     if (archiveEmpty && !inAreaRing) {
         RTP_DBG("[RTP][扩圈] 存档里维度{}没有任何区块, 区外不必再扫", s.dimid);
@@ -944,6 +1030,7 @@ RandomTeleport::StepResult RandomTeleport::stepExpand(Session& s, Level& level, 
         if (v == ChunkVerdict::Safe) {
             RTP_DBG("[RTP][扩圈] r={} chunk({},{}) 命中安全列 ({}, {}, {})",
                     s.expandRing, ccx, ccz, blockXOf(pos.x), (int)pos.y, blockXOf(pos.z));
+            s.landingFromSave = (src == ChunkSource::Table || src == ChunkSource::Archive);
             finishTeleport(s, p, true, &pos);
             return StepResult::Done;
         }
@@ -1099,9 +1186,11 @@ void RandomTeleport::tick() {
         }
     }
 
-    // 首个 tick: 清理上次运行崩溃/异常残留的常加载区域（持久化区域重启会被引擎预加载, 必须兜底）
+    // 清理上次运行崩溃/异常残留的常加载区域（命令建的区域是持久化的, 重启会被引擎预加载,
+    // 而且 LevelStorage 里的记录得靠命令才删得掉）。放到第 20 tick 做: 那时命令系统一定就绪,
+    // 太早执行命令可能失败, 失败就只剩"从内存列表摘掉"这条兜底, 存储记录会一直留着。
     static bool sPurged = false;
-    if (!sPurged) {
+    if (!sPurged && mTickCounter >= 20) {
         sPurged = true;
         auto level = ll::service::getLevel();
         if (level) purgeStaleRtpAreas(*level);

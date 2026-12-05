@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // RandomTeleport 内部共享声明: 会话状态机(RandomTeleport.cpp)、地表扫描(SurfaceScan.cpp)、
 // 常加载区域(TickingAreaUtil.cpp) 三个文件共用的常量/类型/辅助函数, 免得各自复制一份。
 #include "BedrockLevelReader.h"
@@ -30,6 +30,11 @@ inline constexpr int RTP_STEPS_PER_TICK        = 8;     // 单会话每 tick 最
 // （r=4 要处理 81 块 ≈ 50 tick, r=2 只 25 块 ≈ 13 tick）, 而且一次性往生成队列塞 81 块
 // 也会把 MSPT 顶起来, 所以等待期和宽限期都用小区域。
 inline constexpr int RTP_WAIT_AREA_RADIUS_CHUNKS = 2;
+// 常加载区域半径上限（区块）: /tickingarea circle 的半径就是这个上限（引擎侧限制）。
+// 半径填超了命令直接失败, 所以两条后端（引擎 API / 原版命令）都按它夹一次。
+inline constexpr int kMaxAreaRadiusChunks = 4;
+// 常加载区域登记失败后的重试间隔（tick）。失败时不能每 tick 重试: 那会变成每秒 20 条命令。
+inline constexpr int RTP_AREA_RETRY_TICKS = 20;
 // 落点用的宽限区域半径。与等待半径相同 => 常见情况根本不用另挂区域（落点已在等待区域内）,
 // 少一次"撤旧挂新"和几十块的额外生成; 玩家视野本来就会把周围拉起来。
 inline constexpr int RTP_GRACE_AREA_RADIUS_CHUNKS = 2;
@@ -53,6 +58,12 @@ inline constexpr int RTP_PUBLISH_MAX_RETRY     = 3;     // 发布区域核对最
 inline constexpr char RTP_AREA_PREFIX[]        = "mtpsrtp_";  // 区域名前缀（清理残留用）
 // 落点表缓存命中时不必重算; 没命中则推迟到开服稳定后再重建（别和开服抢磁盘）
 inline constexpr int RTP_LANDING_DEFER_SECONDS = 45;
+// lite 索引: 首次尝试前等多久 / 失败后重试间隔（毫秒）。
+// leveldb 的新数据先写在 <n>.log 里, compaction 之后才有 .ldb; 冷启动时可能一个 .ldb 都没有,
+// 所以"建不起来"不是异常, 等下次 compaction 即可 —— 但绝不能只试一次就永久放弃。
+inline constexpr int RTP_LITE_OPEN_FIRST_DELAY_MS = 3000;
+inline constexpr int RTP_LITE_OPEN_RETRY_MS       = 15000;
+inline constexpr int RTP_LITE_OPEN_RETRY_MAX_MS   = 120000;   // 退避上限
 
 // 日志（debug 开关在 config 的 randomTeleport.debug）
 ll::io::Logger& rtpLogger();
@@ -130,11 +141,16 @@ ChunkVerdict resolveChunk(
 
 // 常加载区域（命令封装）
 std::string makeAreaName(std::string const& playerName);
-// 登记常加载区域（引擎 API, 不落盘; 见 TickingAreaUtil.cpp）
+// 能不能建常加载区域。引擎 API 解析不到时走原版 /tickingarea 命令（26.60 的实际路径）,
+// 所以只要服务端命令系统在就返回 true —— 登记失败由 addRtpArea 的返回值体现。
+bool rtpAreaAvailable();
+// 登记常加载区域（见 TickingAreaUtil.cpp）
 AddTickingAreaStatus addRtpArea(Level& level, int dimid, std::string const& name,
                                 int blockX, int blockZ, int radiusChunks);
 bool        requestChunkLoad(int dimid, int blockX, int blockZ);   // 直接请求引擎处理该区块（Deferred）
 void        removeRtpArea(Level& level, int dimid, std::string const& name);
+// 执行一条原版命令（控制台 Owner 权限）; 只给常加载区域的命令后端用
+bool        runServerCommand(int dimid, std::string const& cmd);
 bool         areaStillPending(Level& level, int dimid, std::string const& name);   // 诊断用
 ITickingArea* findRtpArea(Level& level, int dimid, std::string const& name);       // 诊断用
 void        purgeStaleRtpAreas(Level& level);

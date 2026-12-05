@@ -1,5 +1,5 @@
 ﻿#include "NpcTeleport.h"
-#include "HoloLoad.h"
+#include "HlibAbi.h"
 #include "DataStore.h"
 #include "Config.h"
 #include "Menu.h"
@@ -66,50 +66,67 @@ NpcTeleport& NpcTeleport::getInstance() {
 
 // 载体适配层: 两种载体在库里的差异（管理器、签名、名字牌字段名）只准出现在这里;
 // 本文件其余部分只认「载体 id + isEntity」。
+// HologramLib 缺席时的兜底约定: 读操作返回"查无此物", 写操作原地跳过。
+// 正常路径已在 createCarrierForPoint/init 处用 hlibabi::available() 拦截, 这里只防悬空。
 struct CarrierApi {
     bool isEntity{false};
 
-    hologramlib::IPlayerNpc&    npcs() const { return holo().playerNpcs(); }
-    hologramlib::ICustomEntity& ents() const { return holo().customEntities(); }
-
-    bool exists(int64_t id) const { return isEntity ? ents().exists(id) : npcs().exists(id); }
-    std::vector<int64_t> allIds() const { return isEntity ? ents().getAllIds() : npcs().getAllIds(); }
+    bool exists(int64_t id) const {
+        auto* l = hlibabi::lib();
+        if (!l) return false;
+        return isEntity ? l->customEntities().exists(id) : l->playerNpcs().exists(id);
+    }
+    std::vector<int64_t> allIds() const {
+        auto* l = hlibabi::lib();
+        if (!l) return {};
+        return isEntity ? l->customEntities().getAllIds() : l->playerNpcs().getAllIds();
+    }
     bool tag(int64_t id, std::string& out) const {
+        auto* l = hlibabi::lib();
+        if (!l) return false;
         if (isEntity) {
             hologramlib::CustomEntityConfig c;
-            if (!ents().get(id, c)) return false;
+            if (!l->customEntities().get(id, c)) return false;
             out = c.nametag;
         } else {
             hologramlib::PlayerNpcConfig c;
-            if (!npcs().get(id, c)) return false;
+            if (!l->playerNpcs().get(id, c)) return false;
             out = c.name;
         }
         return true;
     }
     // 载体当前坐标（认领时比位置用; 两种载体的配置里都有坐标）
     bool pos(int64_t id, float& x, float& z, int& dim) const {
+        auto* l = hlibabi::lib();
+        if (!l) return false;
         if (isEntity) {
             hologramlib::CustomEntityConfig c;
-            if (!ents().get(id, c)) return false;
+            if (!l->customEntities().get(id, c)) return false;
             x = c.x, z = c.z, dim = c.dimension;
         } else {
             hologramlib::PlayerNpcConfig c;
-            if (!npcs().get(id, c)) return false;
+            if (!l->playerNpcs().get(id, c)) return false;
             x = c.x, z = c.z, dim = c.dimension;
         }
         return true;
     }
     void setClientYaw(int64_t id, std::string const& playerName, float yaw) const {
-        if (isEntity) ents().setPlayerRotation(id, playerName, yaw, 0.0f);   // 实体接口带 pitch
-        else          npcs().setPlayerRotation(id, playerName, yaw);          // NPC 接口没有 pitch
+        auto* l = hlibabi::lib();
+        if (!l) return;
+        if (isEntity) l->customEntities().setPlayerRotation(id, playerName, yaw, 0.0f);   // 实体接口带 pitch
+        else          l->playerNpcs().setPlayerRotation(id, playerName, yaw);             // NPC 接口没有 pitch
     }
     void clearClientYaws(int64_t id) const {
-        if (isEntity) ents().clearPlayerRotations(id);
-        else          npcs().clearPlayerRotations(id);
+        auto* l = hlibabi::lib();
+        if (!l) return;
+        if (isEntity) l->customEntities().clearPlayerRotations(id);
+        else          l->playerNpcs().clearPlayerRotations(id);
     }
     void destroy(int64_t id) const {
-        if (isEntity) ents().destroy(id);
-        else          npcs().destroy(id);
+        auto* l = hlibabi::lib();
+        if (!l) return;
+        if (isEntity) l->customEntities().destroy(id);
+        else          l->playerNpcs().destroy(id);
     }
 };
 CarrierApi carrierApi(bool isEntity) { return CarrierApi{isEntity}; }
@@ -136,6 +153,16 @@ std::string carrierTagOf(BlockTpPoint const& p) {
 
 // 唯一创建入口
 void NpcTeleport::createCarrierForPoint(BlockTpPoint const& point) {
+    // HologramLib 未加载: 载体（假玩家NPC/虚假实体）与悬浮字整体不可用（提示一次, 不刷屏）
+    if (!hlibabi::available()) {
+        static bool sLogged = false;
+        if (!sLogged) {
+            sLogged = true;
+            npcLogger().warn("[载体] HologramLib 未加载, NPC传送点与悬浮字功能已禁用");
+        }
+        return;
+    }
+
     // 重建前先收掉旧悬浮字: 悬浮字每次都是新 id, 旧的不清会在客户端叠出好几行
     destroyHologramOf(point.name);
 
@@ -174,6 +201,9 @@ void NpcTeleport::createNpcCarrier(BlockTpPoint const& point, NpcRuntime& rt) {
     std::string const skinId = skins::resolve(point.skinId);
     if (skinId.empty()) return;   // resolve 里已打错误日志
 
+    auto* hlib = hlibabi::lib();
+    if (!hlib) return;   // createCarrierForPoint 已拦, 这里只兜底
+
     CarrierPos const cp = carrierPosOf(point);
     hologramlib::PlayerNpcConfig cfg;
     cfg.name      = carrierTagOf(point);
@@ -186,7 +216,7 @@ void NpcTeleport::createNpcCarrier(BlockTpPoint const& point, NpcRuntime& rt) {
     cfg.scale     = point.scale;
     cfg.enabled   = point.enabled;
 
-    int64_t const id = carrierApi(false).npcs().create(cfg);
+    int64_t const id = hlib->playerNpcs().create(cfg);
     if (id < 0) {
         npcLogger().warn("[载体] 假玩家NPC 创建失败: 点={} 名称={} 皮肤={} 返回={}（-3=皮肤未注册）",
                          point.name, cfg.name, cfg.skinId, id);
@@ -197,7 +227,9 @@ void NpcTeleport::createNpcCarrier(BlockTpPoint const& point, NpcRuntime& rt) {
 
 // 虚假实体载体: AddActorPacket 直发客户端, 不占服务端实体系统; 实体类型可填
 void NpcTeleport::createEntityCarrier(BlockTpPoint const& point, NpcRuntime& rt) {
-    auto& entMgr = holo().customEntities();
+    auto* hlib = hlibabi::lib();
+    if (!hlib) return;   // createCarrierForPoint 已拦, 这里只兜底
+    auto& entMgr = hlib->customEntities();
 
     CarrierPos const cp = carrierPosOf(point);
     hologramlib::CustomEntityConfig cfg;
@@ -252,7 +284,9 @@ void NpcTeleport::createEntityCarrier(BlockTpPoint const& point, NpcRuntime& rt)
 // 文本里的换行拆成多行下发（表单约定用 "\n" 字面量输入, 存进数据时已解码成真换行）
 void NpcTeleport::createHologramForPoint(BlockTpPoint const& point, NpcRuntime& rt) {
     if (!point.floatingTextEnabled || point.floatingText.empty()) return;
-    auto&            textMgr = holo().holograms();
+    auto* hlib = hlibabi::lib();
+    if (!hlib) return;
+    auto&            textMgr = hlib->holograms();
     CarrierPos const cp      = carrierPosOf(point);
     int64_t          holoId  = textMgr.create(cp.x, cp.y + point.floatingOffsetY, cp.z);
     if (holoId <= 0) return;
@@ -273,7 +307,7 @@ void NpcTeleport::createHologramForPoint(BlockTpPoint const& point, NpcRuntime& 
 void NpcTeleport::destroyHologramOf(std::string const& pointName) {
     auto it = mNpcs.find(pointName);
     if (it == mNpcs.end() || it->second.holoId <= 0) return;
-    holo().holograms().destroy(it->second.holoId);
+    if (auto* hlib = hlibabi::lib()) hlib->holograms().destroy(it->second.holoId);
     it->second.holoId = -1;
 }
 
@@ -291,18 +325,16 @@ void NpcTeleport::destroyCarrier(std::string const& pointName) {
         mIdToPoint.erase(rt.carrierId);
     }
     if (rt.holoId > 0) {
-        holo().holograms().destroy(rt.holoId);
+        if (auto* hlib = hlibabi::lib()) hlib->holograms().destroy(rt.holoId);
     }
     mNpcs.erase(it);
 }
 
 void NpcTeleport::destroyAllNpcs() {
-    // HologramLib 没就绪时（enable 未成功）这里什么都别做: 那些 id 本来就是空的,
-    // 硬调反而会踩到延迟加载桩（解析失败时它抛异常, 不是返回空）
-    if (!holoReady()) { mNpcs.clear(); mIdToPoint.clear(); return; }
+    auto* hlib = hlibabi::lib();
     for (auto& [name, rt] : mNpcs) {
         if (rt.carrierId > 0 && !(rt.isEntity && rt.mhrOwned)) carrierApi(rt.isEntity).destroy(rt.carrierId);
-        if (rt.holoId > 0) holo().holograms().destroy(rt.holoId);
+        if (rt.holoId > 0 && hlib) hlib->holograms().destroy(rt.holoId);
     }
     mNpcs.clear();
     mIdToPoint.clear();
@@ -413,8 +445,7 @@ void NpcTeleport::tick() {
     static uint32_t sLookTick = 0;
     if ((++sLookTick % 2) != 0) return;          // 10Hz 节流（与 MHR 同）
     if (mNpcs.empty()) return;
-    // HologramLib 没就绪（enable 没成功）就不进这个世界操作路径: 下面每一步都要调它的接口
-    if (!holoReady()) return;
+    if (!hlibabi::available()) return;           // 库缺席时 mNpcs 本应为空, 这里只兜底
 
     auto level = ll::service::getLevel();
     if (!level) return;

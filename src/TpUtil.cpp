@@ -1,4 +1,4 @@
-﻿#include "TpUtil.h"
+#include "TpUtil.h"
 
 #include <ll/api/io/Logger.h>
 #include <ll/api/mod/NativeMod.h>
@@ -76,15 +76,11 @@ bool isPlayerInDimensionTransfer(Player const& player) {
     auto it             = sDimMarks.find(player.getRealName());
     if (it != sDimMarks.end()) dimJustChanged = (sTick - it->second.changedAt) < kDimSettleTicks;
 
-    // ② 换维度请求已经排队、区域还没挂起的那几拍: 问管理器（它管着换维度请求队列）
-    bool managerSuspended = false;
-    if (auto level = ll::service::getLevel()) {
-        try {
-            managerSuspended = level->getPlayerDimensionTransferManager()->_isPlayerSuspended(player);
-        } catch (...) {
-            managerSuspended = false;
-        }
-    }
+    // ② 换维度请求已经排队、区域还没挂起的那几拍: 以前问 PlayerDimensionTransferManager。
+    //    26.60 起 `_isPlayerSuspended` 是 MCNAPI, LeviLamina.lib 不再导出该符号（链接期 LNK2019）,
+    //    而管理器里没有可读的"挂起名单"成员, 所以不再问它 —— ①② 两条已经覆盖同一个状态机:
+    //    区域挂起就是换维度开始, 维度号变化就是换维度结束, 中间那几拍正是客户端加载画面。
+    bool const managerSuspended = false;
     if (managerSuspended && !regionSuspended && !dimJustChanged) {
         if (sManagerOnlyWarned.insert(player.getRealName()).second) {
             ll::mod::NativeMod::current()->getLogger().warn(

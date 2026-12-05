@@ -504,6 +504,7 @@ bool PreLandingPool::pick(int dimid, double ox, double oz, int radius, uint64_t 
         // 间隔约束（同一玩家上次落点）：先把"够远"的点挑一遍，一个都没有再退回不过滤。
         int64_t const avoid2 = (avoidR > 0) ? (int64_t)avoidR * avoidR : 0;
         bool          farPass = avoid2 > 0;   // 第一遍只收"离上次落点够远"的
+        int           tierFilter = wantTier;  // 当前这一遍的种类过滤（-1 = 不限）
 
         // 蓄水池采样：等概率取一个可用点
         auto feed = [&](int64_t k, int64_t limit2, int cx, int cz) {
@@ -513,7 +514,7 @@ bool PreLandingPool::pick(int dimid, double ox, double oz, int radius, uint64_t 
                 if (idx >= d.points.size()) continue;
                 PreLanding const& p = d.points[idx];
                 if (p.state == kPlStateInvalid) continue;
-                if (wantTier >= 0 && p.tier != (uint8_t)wantTier) continue;
+                if (tierFilter >= 0 && p.tier != (uint8_t)tierFilter) continue;
                 int64_t const dx  = (int64_t)p.x - cx;
                 int64_t const dz  = (int64_t)p.z - cz;
                 int64_t const d2  = dx * dx + dz * dz;
@@ -536,14 +537,25 @@ bool PreLandingPool::pick(int dimid, double ox, double oz, int radius, uint64_t 
             auto const keys = candidateBucketsLocked(dimid, ox, oz, radius);
             for (int64_t k : keys) feed(k, r2, (int)ox, (int)oz);
         };
-
-        collectAndFeed();
-        if (!has && farPass) {
-            // 全都在上次落点附近（已加载类聚集在已探索区时会出现）→ 放开间隔约束重来一遍
-            farPass = false;
-            n       = 0;
+        auto passWith = [&](int tier) {
+            tierFilter = tier;
+            n          = 0;
+            has        = false;
+            farPass    = avoid2 > 0;
             collectAndFeed();
-        }
+            if (!has && farPass) {
+                // 全都在上次落点附近（已加载类聚集在已探索区时会出现）→ 放开间隔约束重来一遍
+                farPass = false;
+                n       = 0;
+                collectAndFeed();
+            }
+            return has;
+        };
+
+        // 优先"已加载类"（存档里有数据 → 落点直接从存档点算、不用等地形生成）。
+        // 没有已加载类（还没补齐 / 半径内没有）才退到"未加载类"（要生成，慢）。
+        if (wantTier < 0 && !passWith(kPlTierLoaded)) passWith(-1);
+        else if (wantTier >= 0) passWith(wantTier);
         if (!has) return false;
     }
 
@@ -600,6 +612,27 @@ void PreLandingPool::markInvalid(int dimid, int x, int z) {
 void PreLandingPool::setResident(std::vector<PreLanding> const& pts) {
     std::unique_lock lk(mMutex);
     mResident = pts;
+}
+
+// 消费一个池点: 传送用过之后把它从池里摘掉, 位子留给后台补货（这就是"静默补货"的一半,
+// 另一半在 LandingPoolService 的后台线程里）。摘掉的点不再参与抽取 → 连续传送不会反复
+// 落到同一处。
+bool PreLandingPool::consumePoint(int dimid, int x, int z, int& tierOut) {
+    if (dimid < 0 || dimid > 2) return false;
+    std::unique_lock lk(mMutex);
+    auto&           pts = mDims[dimid].points;
+    for (size_t i = 0; i < pts.size(); i++) {
+        if (pts[i].x != x || pts[i].z != z) continue;
+        tierOut = pts[i].tier;
+        pts.erase(pts.begin() + (ptrdiff_t)i);
+        rebuildIndexLocked(dimid);
+        // 常驻点表里也去掉（预热器按坐标索引）
+        for (auto it = mResident.begin(); it != mResident.end(); ++it) {
+            if (it->x == x && it->z == z) { mResident.erase(it); break; }
+        }
+        return true;
+    }
+    return false;
 }
 
 bool PreLandingPool::takeWarmCandidate(int dimid, double ox, double oz, int radius, uint64_t seed,
@@ -719,25 +752,69 @@ std::vector<PreLanding> PreLandingPool::harvestLoaded(int dimid, Region const& r
                                                       HarvestStats& st) {
     std::vector<PreLanding> out;
     st = HarvestStats{};
-    auto table = ArchiveScanner::getInstance().snapshotLandings(dimid);
-    if (table.empty() || want == 0) return out;
+    auto& arch = ArchiveScanner::getInstance();
+    if (!arch.ready() || want == 0) return out;
     auto& sampler = BiomeSampler::getInstance();
     if (!sampler.ready()) return out;
+
+    auto posKey = [](int x, int z) { return ((int64_t)x << 32) ^ (int64_t)(uint32_t)z; };
+    std::unordered_set<int64_t> existing;
+    existing.reserve(avoid.size() * 2 + 16);
+    for (PreLanding const& p : avoid) existing.insert(posKey(p.x, p.z));
+
+    int64_t const r2 = (reg.valid && reg.radius > 0) ? (int64_t)reg.radius * reg.radius : 0;
+
+    // ── 轻量模式（默认）: 直接从存档里"抽样 + 点算"这一两个点, 不再读整张落点表 ──
+    // 成本: 抽一个 chunk ≈ 读一个数据块; 点算落点 ≈ 读 1~2 个块。10 个点 ≈ 几毫秒。
+    if (arch.liteMode()) {
+        uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count()
+                      ^ (uint64_t)dimid * 0x9E3779B97F4A7C15ull;
+        int const maxTries = std::max<int>(64, (int)want * 24);
+        // 已经试过的 chunk（避免同一批反复抽到）
+        std::unordered_set<int64_t> tried;
+        for (int t = 0; t < maxTries && out.size() < want; t++) {
+            int cx = 0, cz = 0;
+            if (!arch.sampleChunkCoords(dimid, seed + (uint64_t)t * 0xBF58476D1CE4E5B9ull, cx, cz)) break;
+            st.examined++;
+            int64_t const key = ((int64_t)cx << 32) ^ (int64_t)(uint32_t)cz;
+            if (!tried.insert(key).second) continue;
+
+            int const x = cx * 16 + 8;
+            int const z = cz * 16 + 8;
+            if (existing.count(posKey(x, z))) { st.already++; continue; }
+            if (r2 > 0) {
+                int64_t const dx = (int64_t)x - (int64_t)reg.originX;
+                int64_t const dz = (int64_t)z - (int64_t)reg.originZ;
+                if (dx * dx + dz * dz > r2) continue;   // 不在预设范围内（采样是全世界的）
+            }
+            auto const s = sampler.sample(x, z);
+            if (!s.ok || s.excluded) continue;
+            BedrockLevelReader::Landing ld{};
+            if (!arch.computeLanding(cx, cz, dimid, ld)) continue;   // 存档里没这块（理论上不会）
+            if (ld.state != BedrockLevelReader::LAND_SAFE) continue;  // 整块无安全列举（大洋/岩浆湖）
+            st.qualified++;
+
+            PreLanding p{};
+            p.x        = ld.cx * 16 + (ld.lx >= 0 && ld.lx < 16 ? ld.lx : 8);
+            p.z        = ld.cz * 16 + (ld.lz >= 0 && ld.lz < 16 ? ld.lz : 8);
+            p.approxY  = ld.y;                 // 已加载类存真实站立 Y
+            p.biome    = (uint16_t)(s.biome < 0 ? 0 : s.biome);
+            p.tier     = kPlTierLoaded;
+            p.state    = kPlStateVerified;
+            p.lastUsed = 0;
+            out.push_back(p);
+        }
+        return out;
+    }
+
+    // ── 全量模式（precompute.mode = "full"）: 从整张落点表里等距采样 ──
+    auto table = arch.snapshotLandings(dimid);
+    if (table.empty() || want == 0) return out;
 
     // 考察预算：每点一次群系采样（≈90µs），所以不能把整张大表都过一遍。
     // 小表（本服 1312 条）stride=1, 全都看；大表按 want*4 等距看一遍。
     size_t const examineBudget = std::max<size_t>(want * 4, 512);
     size_t const stride = std::max<size_t>(1, table.size() / std::max<size_t>(1, examineBudget));
-    int64_t const r2   = (int64_t)reg.radius * reg.radius;
-
-    // 已在池里的点（必须去重）: 否则每次开服都会把同一批落点再收一遍 —— 池里堆满
-    // 重复坐标, 抽取时它们被命中的概率成倍放大, 且库存数字虚高看不出问题。
-    std::unordered_set<int64_t> existing;
-    existing.reserve(avoid.size() * 2 + 16);
-    for (PreLanding const& p : avoid) {
-        existing.insert(((int64_t)p.x << 32) ^ (int64_t)(uint32_t)p.z);
-    }
-    auto posKey = [](int x, int z) { return ((int64_t)x << 32) ^ (int64_t)(uint32_t)z; };
 
     // ── 第一遍：挑出全部合格候选（LAND_SAFE + 在区域内 + 群系合格 + 不在池里）──
     struct Cand { int x, z, y, biome; };

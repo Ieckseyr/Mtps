@@ -1,4 +1,4 @@
-﻿#include "Config.h"
+#include "Config.h"
 #include "LandingPoolService.h"   // syncPoolRegionsFromPresets（配置变更 → 预落点池区域同步）
 
 #include <ll/api/io/Logger.h>
@@ -78,7 +78,7 @@ json Config::defaultConfig() {
         "randomTeleport": {
             "enabled": true, "cooldownSeconds": 120, "maxAttempts": 50,
             "debug": false, "preferKnownLandings": false, "landingHoldTicks": 40,
-            "precompute": { "enabled": true, "maxLandings": 0 },
+            "precompute": { "enabled": true, "mode": "lite", "maxLandings": 10 },
             "biome": {
                 "enabled": true,
                 "source": "cubiomes",
@@ -91,8 +91,8 @@ json Config::defaultConfig() {
             },
             "pool": {
                 "enabled": true,
-                "loadedTarget": 1000,
-                "unloadedTarget": 3000,
+                "loadedTarget": 10,
+                "unloadedTarget": 10,
                 "bucketSize": 512,
                 "hitRadius": 500,
                 "minSeparation": 64,
@@ -102,7 +102,7 @@ json Config::defaultConfig() {
                 "rebuildOnRadiusChange": true,
                 "file": "landingpool.bin",
                 "warm": {
-                    "enabled": true,
+                    "enabled": false,
                     "startDelaySeconds": 90,
                     "intervalSeconds": 30,
                     "keepResident": 4,
@@ -333,10 +333,14 @@ void Config::buildCaches() {
     // 周围区块没加载完时最多再等多少拍（调小 = 传送更快，代价是落点周围可能先短暂空白）
     mLandingHoldTicks   = std::max(5, std::min(200, jint(rtp, "landingHoldTicks", 40)));
 
-    // 落点表预计算: 是否启用 + 预计算落点上限（chunk 数, 0 = 不限制）
+    // 落点预计算: 是否启用 + 模式（lite/full）+ 预计算落点上限（chunk 数, 0 = 不限制）
     auto const& pre = subOf(rtp, "precompute");
     mLandPrecomputeEnabled = jbool(pre, "enabled", true);
-    mLandPrecomputeMax     = std::max(0, jint(pre, "maxLandings", 0));
+    {
+        std::string mode = jstr(pre, "mode", "lite");
+        mLandPrecomputeLite = !(mode == "full" || mode == "legacy");   // 认不出来就当 lite
+    }
+    mLandPrecomputeMax     = std::max(0, jint(pre, "maxLandings", 10));
 
     // 群系采样（cubiomes 按世界种子推算; 与 ZXDash 群系底图同源同切片）
     auto const& bio = subOf(rtp, "biome");
@@ -359,8 +363,8 @@ void Config::buildCaches() {
     // 预落点池: 已加载类/未加载类目标数量、命中半径、淘汰规则等
     auto const& pl = subOf(rtp, "pool");
     mPoolEnabled        = jbool(pl, "enabled", true);
-    mPoolLoadedTarget   = std::max(0, jint(pl, "loadedTarget", 1000));
-    mPoolUnloadedTarget = std::max(0, jint(pl, "unloadedTarget", 3000));
+    mPoolLoadedTarget   = std::max(0, jint(pl, "loadedTarget", 10));
+    mPoolUnloadedTarget = std::max(0, jint(pl, "unloadedTarget", 10));
     mPoolBucketSize     = std::max(16, jint(pl, "bucketSize", 512));
     mPoolHitRadius      = std::max(0, jint(pl, "hitRadius", 500));
     mPoolMinSeparation  = std::max(1, jint(pl, "minSeparation", 64));
@@ -373,7 +377,7 @@ void Config::buildCaches() {
 
     // 预热（把池里的"待生成"点逐个在后台生成出来）
     auto const& warm = subOf(pl, "warm");
-    mWarmEnabled            = jbool(warm, "enabled", true);
+    mWarmEnabled            = jbool(warm, "enabled", false);
     mWarmStartDelaySeconds  = std::max(5, std::min(3600, jint(warm, "startDelaySeconds", 90)));
     mWarmIntervalSeconds    = std::max(1, std::min(3600, jint(warm, "intervalSeconds", 30)));
     mWarmKeepResident       = std::max(0, std::min(32, jint(warm, "keepResident", 4)));
@@ -532,6 +536,38 @@ bool Config::migrateLegacy() {
         && (*rtp)["pool"].is_object() && !(*rtp)["pool"].contains("warm")) {
         (*rtp)["pool"]["warm"] = defaultConfig()["randomTeleport"]["pool"]["warm"];
         changed                = true;
+    }
+    // 26.60 这版把"预计算"整个改成"轻量索引 + 按需点算 + 小池子静默补货":
+    //   · precompute.mode 补默认 lite（老配置里没有这个键）
+    //   · precompute.maxLandings 是旧默认 0（= 不限制）就改成 10 —— 老语义下它会扫全表,
+    //     有用户配的值（不是 0）就不动
+    //   · pool.loadedTarget / unloadedTarget 还是旧默认 1000 / 3000 就缩到 10（同上, 只搬默认值）
+    if (rtp != mConfig.end() && rtp->is_object()) {
+        auto pre = rtp->find("precompute");
+        if (pre != rtp->end() && pre->is_object()) {
+            if (!pre->contains("mode")) {
+                (*pre)["mode"] = "lite";
+                changed        = true;
+            }
+            auto const maxIt = pre->find("maxLandings");
+            if (maxIt != pre->end() && maxIt->is_number_integer() && maxIt->get<int>() == 0) {
+                (*pre)["maxLandings"] = 10;
+                changed               = true;
+            }
+        }
+        auto pool = rtp->find("pool");
+        if (pool != rtp->end() && pool->is_object()) {
+            auto lt = pool->find("loadedTarget");
+            if (lt != pool->end() && lt->is_number_integer() && lt->get<int>() == 1000) {
+                (*pool)["loadedTarget"] = 10;
+                changed                 = true;
+            }
+            auto ut = pool->find("unloadedTarget");
+            if (ut != pool->end() && ut->is_number_integer() && ut->get<int>() == 3000) {
+                (*pool)["unloadedTarget"] = 10;
+                changed                   = true;
+            }
+        }
     }
     return changed;
 }

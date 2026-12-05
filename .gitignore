@@ -9,7 +9,7 @@
 *.exp
 *.old
 *.zip
-
+/docs/
 # 编辑器 / 系统
 .vs/
 .vscode/
@@ -17,5 +17,11 @@
 Thumbs.db
 Desktop.ini
 
-# 临时验证脚本
+# 临时验证脚本 / 离线自检产物
 .tmp_*/
+/.selftest/
+
+# 本地构建日志 / 二进制备份 / 凭证探测残留（不进仓库）
+/.xmake_build.log
+/CON
+*.bak-*

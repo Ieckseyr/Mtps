@@ -1,7 +1,8 @@
-﻿// Mtps.cpp - 插件入口: 命令注册 / 事件监听 / NPC 交互路由 / tick 驱动
+// Mtps.cpp - 插件入口: 命令注册 / 事件监听 / NPC 交互路由 / tick 驱动
 #include "Mtps.h"
 
 #include "ArchiveScanner.h"
+#include "BdsSym.h"
 #include "Config.h"
 #include "DataStore.h"
 #include "LandingPoolService.h"
@@ -10,7 +11,7 @@
 #include "PoolWarmer.h"
 #include "NpcTeleport.h"
 #include "NpcSkin.h"
-#include "HoloLoad.h"
+#include "HlibAbi.h"
 #include "RandomTeleport.h"
 #include "TpaRally.h"
 #include "TpUtil.h"
@@ -77,11 +78,6 @@ Player* checkOp(CommandOrigin const& origin, CommandOutput& output) {
     return player;
 }
 
-// 命令参数结构（命名空间级, 避免局部 struct 触发 MSVC ICE）
-struct ActionP {
-    std::string action{""};
-};
-
 // ── 出错探针 ──────────────────────────────────────────────────────────────
 // LL 的指令接口在云上会抛异常, 但 /EHa 的 catch(...) 拿不到异常码, 日志只能写"出错"。
 // 这里用一个不含 C++ 对象的独立函数 + __except 把真实的 SEH 码抓出来:
@@ -122,6 +118,13 @@ void commandReload(CommandOutput& output) {
 }
 
 } // namespace
+
+// 命令参数结构（命名空间级, 避免局部 struct 触发 MSVC ICE）。
+// 必须在匿名命名空间之外: clang(26.60 起用 clang-cl 构建) 下 pfr 反射要求参数类型有链接,
+// 否则报 "fake_object<...> ... its type does not have linkage"（MeowPAPI 的 PageParam 同款）
+struct ActionP {
+    std::string action{""};
+};
 
 Mtps& Mtps::getInstance() {
     static Mtps instance;
@@ -174,46 +177,44 @@ bool Mtps::enable() {
 }
 
 bool Mtps::enableInner() {
-    // HologramLib 是延迟加载的（见 HoloLoad.cpp）: 先把它显式捞进来, 捞不到就明确报错,
-    // 而不是让整个插件在"无法加载 Mtps"里静默消失
-    if (!preloadHologramLib()) return false;
+    // HologramLib 为软依赖（运行期动态解析, 不参与链接）: 未安装 / 版本不符时
+    // 只禁用 NPC传送点/悬浮字/皮肤, 其余功能不受影响。
+    // 版本要求 1.19.1（多播 ghost 交互 + NPC 皮肤 blob API）, 握手在 hlibabi::available() 内。
+    if (hlibabi::available()) {
+        uint32_t const ver = hlibabi::lib()->version();
 
-    // HologramLib 版本协商: 需要 1.19.1（多播 ghost 交互 + NPC 皮肤 blob API）
-    constexpr uint32_t kRequired = 0x011901;
-    auto const        ver        = holo().version();
-    if (ver < kRequired) {
-        getSelf().getLogger().error("HologramLib 版本过低: 当前 0x{:06X}, 需要 >= 0x011901 (1.19.1)", ver);
-        getSelf().getLogger().error("请将新版 HologramLib.dll 部署到 plugins/HologramLib/ 后重启服务器");
-        return false;
-    }
+        // 启用各步骤都留一行日志: 这一路要调引擎和 HologramLib, 万一某步把访问冲突带出来,
+        // 有步骤日志才能一眼看出是哪一步（踩过一次: 只看到"载体已创建"然后进程就没了）
+        if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 1/6 HologramLib 版本=0x{:06X}, 开始扫皮肤目录", ver);
 
-    // 启用各步骤都留一行日志: 这一路要调引擎和 HologramLib, 万一某步把访问冲突带出来,
-    // 有步骤日志才能一眼看出是哪一步（踩过一次: 只看到"载体已创建"然后进程就没了）
-    if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 1/6 HologramLib 版本=0x{:06X}, 开始扫皮肤目录", ver);
+        // 皮肤: 先把 npc_skins 目录（以及 Config.skins.extraDirs, 默认含 MHR 的皮肤目录）
+        // 扫一遍注册好 —— 后面创建 NPC 要按 skinId 去注册表里取, 取不到就创建不出来
+        skins::refresh();
+        if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 2/6 皮肤就绪, 开始创建 NPC/实体载体");
 
-    // 皮肤: 先把 npc_skins 目录（以及 Config.skins.extraDirs, 默认含 MHR 的皮肤目录）
-    // 扫一遍注册好 —— 后面创建 NPC 要按 skinId 去注册表里取, 取不到就创建不出来
-    skins::refresh();
-    if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 2/6 皮肤就绪, 开始创建 NPC/实体载体");
+        // 创建 NPC 传送点（HologramLib IPlayerNpc + 常显悬浮字 + 皮肤 blob 恢复）
+        NpcTeleport::getInstance().init();
+        if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 3/6 载体就绪, 注册 ghost 交互监听");
 
-    // 创建 NPC 传送点（HologramLib IPlayerNpc + 常显悬浮字 + 皮肤 blob 恢复）
-    NpcTeleport::getInstance().init();
-    if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 3/6 载体就绪, 注册 ghost 交互监听");
-
-    // Ghost 交互多播监听（NPC 域: 右键 NPC 触发传送）
-    mGhostToken = holo().addGhostInteractListener(
-        [](hologramlib::GhostInteractEvent const& ev) {
-            // 1=右键交互 2=左键攻击 4=交互更新（某些客户端蹲下右键发的是 4）;
-            // 是否触发由点位开关与编辑工具决定, 都在 NpcTeleport 内判断
-            if (ev.action != 1 && ev.action != 2 && ev.action != 4) return;
-            // 两种载体（假玩家NPC / 虚假实体）走同一个入口, 内部自己按 id 路由
-            NpcTeleport::getInstance().onInteract(ev.domain, ev.playerName, ev.id, ev.action);
+        // Ghost 交互多播监听（NPC 域: 右键 NPC 触发传送）
+        mGhostToken = hlibabi::lib()->addGhostInteractListener(
+            [](hologramlib::GhostInteractEvent const& ev) {
+                // 1=右键交互 2=左键攻击 4=交互更新（某些客户端蹲下右键发的是 4）;
+                // 是否触发由点位开关与编辑工具决定, 都在 NpcTeleport 内判断
+                if (ev.action != 1 && ev.action != 2 && ev.action != 4) return;
+                // 两种载体（假玩家NPC / 虚假实体）走同一个入口, 内部自己按 id 路由
+                NpcTeleport::getInstance().onInteract(ev.domain, ev.playerName, ev.id, ev.action);
+            }
+        );
+        if (mGhostToken == 0) {
+            getSelf().getLogger().warn("Ghost 交互多播监听注册失败, NPC 传送交互不可用");
         }
-    );
-    if (mGhostToken == 0) {
-        getSelf().getLogger().warn("Ghost 交互多播监听注册失败, NPC 传送交互不可用");
+        if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 4/6 交互监听就绪, 注册指令");
+    } else {
+        getSelf().getLogger().warn(
+            "HologramLib 未加载或版本不符(需要 >= 0x011901), NPC传送点/悬浮字/皮肤功能已禁用; 其余功能不受影响"
+        );
     }
-    if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 4/6 交互监听就绪, 注册指令");
 
     // 指令注册单独兜一层: 命令注册表没就绪 / 版本不匹配都会在这里出访问冲突,
     // 不该让整个插件跟着停用 —— 记下条数, 等服务器 tick 起来后再重试几次
@@ -259,11 +260,16 @@ bool Mtps::enableInner() {
 
     if (Config::getInstance().debug()) getSelf().getLogger().info("[启用] 5/6 指令与 tick 监听就绪, 注册 PAPI 与存档索引");
 
-    // RTP 存档直读: 后台线程建 .ldb 索引（大存档十几秒, 不卡启用; 就绪前 RTP 回退生成路径）
+    // BDS 内部（MCNAPI）符号: 26.60 起 LeviLamina.lib 不再导出它们, 改运行期解析。
+    // 这里提前解析一次, 失败也只是"常加载区域不可用"(降级), 所以只打日志不阻断启用。
+    bdssym::init();
+    getSelf().getLogger().info("[RTP] {}", bdssym::statusText());
+
+    // RTP 存档直读: 后台线程建轻量索引（只读 footer + index block, 毫秒级; 大存档也不卡开服）
     ArchiveScanner::getInstance().startAsync();
 
-    // 预落点池: 后台线程（再延后 45s）按世界种子用 cubiomes 补齐预落点。
-    // 只补缺口 —— 已落盘的点直接复用, 不再重新扫一遍。就绪前随机传送走原有四级数据源。
+    // 预落点池: 后台线程按世界种子用 cubiomes 补齐预落点，之后进入"静默补货"模式。
+    // 只补缺口 —— 已落盘的点直接复用; 就绪前随机传送走原有四级数据源。
     startLandingPoolService();
 
     // 预热: 把池里的"待生成"点逐个在后台生成出来（限速 + 有玩家传送时让路，见 PoolWarmer.h）
@@ -596,9 +602,9 @@ void Mtps::retryRegisterCommands() {
 }
 
 bool Mtps::disable() {
-    // 移除 ghost 多播监听（HologramLib 没就绪就跳过, 别在停用路径上再碰延迟加载桩）
-    if (mGhostToken != 0 && holoReady()) {
-        holo().removeGhostInteractListener(mGhostToken);
+    // 移除 ghost 多播监听（HologramLib 未加载时库侧本就没有监听, 直接清 token）
+    if (mGhostToken != 0) {
+        if (auto* hlib = hlibabi::lib()) hlib->removeGhostInteractListener(mGhostToken);
         mGhostToken = 0;
     }
     if (mTickListener) {

@@ -1,5 +1,5 @@
 ﻿#include "NpcSkin.h"
-#include "HoloLoad.h"
+#include "HlibAbi.h"
 #include "NpcSkinSteve.h"
 #include "Config.h"
 
@@ -22,7 +22,11 @@ namespace {
 
 ll::io::Logger& log() { return ll::mod::NativeMod::current()->getLogger(); }
 
-hologramlib::IPlayerNpc& npcs() { return holo().playerNpcs(); }
+// HologramLib 未加载时返回 nullptr; 调用方各自兜底（皮肤功能整体不可用）
+hologramlib::IPlayerNpc* npcs() {
+    auto* l = hlibabi::lib();
+    return l ? &l->playerNpcs() : nullptr;
+}
 
 // 默认皮肤文件不存在就生成一份（存在则完全不动它, 用户放的皮肤说了算）
 void ensureDefaultFile() {
@@ -49,9 +53,11 @@ bool readFileInto(fs::path const& p, std::string& out) {
 
 // <id>.bin = HologramLib 皮肤快照（skinId 在 blob 里, 不用猜文件名）
 bool registerBlobFile(fs::path const& p) {
+    auto* n = npcs();
+    if (!n) return false;
     std::string blob;
     if (!readFileInto(p, blob)) return false;
-    return npcs().registerSkinFromBlob(blob);
+    return n->registerSkinFromBlob(blob);
 }
 
 // 快照文件名是 skinId 转义来的（非 [A-Za-z0-9_.-] 的字节写成 %XX, 与 MHR 的存法一致）。
@@ -81,11 +87,13 @@ std::string blobIdFromFileName(std::string const& stem) {
 
 bool registerPngFile(fs::path const& png, std::string const& skinId, std::string geometryData = {}) {
     if (skinId.empty()) return false;
+    auto* n = npcs();
+    if (!n) return false;
     hologramlib::PlayerNpcSkin s;
     s.pngPath      = png.string();
     s.skinId       = skinId;
     s.geometryData = std::move(geometryData);   // 空 = 标准玩家模型
-    return npcs().registerSkin(s);
+    return n->registerSkin(s);
 }
 
 // 子文件夹 = 一套皮肤: 里面第一张 *.png 当贴图, 第一个 *.json 当几何
@@ -119,6 +127,8 @@ struct ScanStat {
 // 扫一个目录: 快照 / 子文件夹 / 散落 PNG 三种形式都认
 // 已经注册过的 skinId 一律跳过 —— 于是"先扫的目录优先"（自己的目录 > 额外目录）
 void scanDir(fs::path const& dir, ScanStat& st) {
+    auto* n = npcs();
+    if (!n) return;
     std::error_code ec;
     if (!fs::is_directory(dir, ec) || ec) return;
 
@@ -128,7 +138,7 @@ void scanDir(fs::path const& dir, ScanStat& st) {
         std::string ext = e.path().extension().string();
         for (char& ch : ext) ch = (char)::tolower((unsigned char)ch);
         if (ext != ".bin") continue;
-        if (npcs().hasSkin(blobIdFromFileName(e.path().stem().string()))) { st.skipped++; continue; }
+        if (n->hasSkin(blobIdFromFileName(e.path().stem().string()))) { st.skipped++; continue; }
         if (registerBlobFile(e.path())) st.blobs++; else st.failed++;
     }
 
@@ -143,12 +153,12 @@ void scanDir(fs::path const& dir, ScanStat& st) {
     std::sort(pngs.begin(), pngs.end());
 
     for (auto const& sub : subs) {
-        if (npcs().hasSkin(sub.filename().string())) { st.skipped++; continue; }
+        if (n->hasSkin(sub.filename().string())) { st.skipped++; continue; }
         if (registerFolder(sub)) st.folders++; else st.failed++;
     }
     for (auto const& png : pngs) {
         std::string const id = png.stem().string();
-        if (npcs().hasSkin(id)) { st.skipped++; continue; }
+        if (n->hasSkin(id)) { st.skipped++; continue; }
         if (registerPngFile(png, id)) st.pngs++; else st.failed++;
     }
 }
@@ -165,7 +175,13 @@ std::vector<fs::path> allDirs() {
 } // namespace
 
 int refresh(bool verbose) {
-    ensureDefaultFile();
+    ensureDefaultFile();   // 本地文件操作, 与库无关: 保证 default.png 始终存在
+
+    auto* n = npcs();
+    if (!n) {
+        if (verbose) log().warn("[皮肤] HologramLib 未加载, 皮肤功能不可用");
+        return 0;
+    }
 
     ScanStat total;
     int      scanned = 0;
@@ -184,7 +200,7 @@ int refresh(bool verbose) {
                        dir.string(), st.blobs, st.folders, st.pngs, st.failed, st.skipped);
         }
     }
-    int const usable = (int)npcs().getSkinIds().size();
+    int const usable = (int)n->getSkinIds().size();
     if (verbose) {
         if (total.failed) {
             log().warn("[皮肤] 有 {} 个皮肤注册失败（PNG 需为 64x64 或 128x128）", total.failed);
@@ -196,7 +212,9 @@ int refresh(bool verbose) {
 
 bool ensure(std::string const& skinId) {
     if (skinId.empty()) return false;
-    if (npcs().hasSkin(skinId)) return true;
+    auto* n = npcs();
+    if (!n) return false;
+    if (n->hasSkin(skinId)) return true;
 
     std::error_code ec;
     for (auto const& dir : allDirs()) {
@@ -213,13 +231,17 @@ bool ensure(std::string const& skinId) {
             if (ec) break;
             if (!e.is_regular_file()) continue;
             if (e.path().extension() != ".bin") continue;
-            if (registerBlobFile(e.path()) && npcs().hasSkin(skinId)) return true;
+            if (registerBlobFile(e.path()) && n->hasSkin(skinId)) return true;
         }
     }
-    return npcs().hasSkin(skinId);
+    return n->hasSkin(skinId);
 }
 
 std::string resolve(std::string const& skinId) {
+    if (!npcs()) {
+        log().warn("[皮肤] HologramLib 未加载, 皮肤功能不可用");
+        return {};
+    }
     if (!skinId.empty() && skinId != kDefaultId) {
         if (ensure(skinId)) return skinId;
         log().warn("[皮肤] 皮肤 '{}' 不可用（npc_skins 里没有?）, 已回落到默认皮肤", skinId);
@@ -231,7 +253,9 @@ std::string resolve(std::string const& skinId) {
 }
 
 std::vector<std::string> available() {
-    auto ids = npcs().getSkinIds();
+    auto* n = npcs();
+    if (!n) return {};
+    auto ids = n->getSkinIds();
     std::sort(ids.begin(), ids.end());
     // 默认皮肤排最前（下拉框默认项）
     auto it = std::find(ids.begin(), ids.end(), kDefaultId);

@@ -95,6 +95,10 @@ public:
     void markVerified(int dimid, int x, int z, int realY);   // 未加载类 → 已加载类（自愈升级）
     void markInvalid(int dimid, int x, int z);               // → 失效，下次补齐替换
 
+    // 消费一个点（传送用掉之后调用）: 从池里摘掉, 位子留给后台"静默补货"。
+    // tierOut 返回被摘掉点的类（kPlTierLoaded / kPlTierUnloaded）; 找不到返回 false。
+    bool consumePoint(int dimid, int x, int z, int& tierOut);
+
     // 后台补齐（只由后台线程调用）。已加载类取点的统计口径：
     //   examined 本次考察的存档落点数，already 其中已在池里的，qualified 其中新合格能入池的
     struct HarvestStats { size_t examined{0}, already{0}, qualified{0}; };

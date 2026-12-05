@@ -1,14 +1,16 @@
-﻿add_rules("mode.debug", "mode.release")
+add_rules("mode.debug", "mode.release")
 
 local function find_local_repo()
     local candidates = {
+        -- 服务器根目录的离线仓库（26.60 SDK，预构建 levilamina 26.60.0）
+        path.join(os.projectdir(), "..", "..", ".llsdk", "liteldev-repo"),
         path.join(os.projectdir(), ".xmake", os.host(), os.arch(), "repositories", "liteldev-repo"),
         path.join(os.projectdir(), "..", "MeowMenu", ".xmake", os.host(), os.arch(), "repositories", "liteldev-repo"),
         path.join(os.projectdir(), "..", "MeowPAPI", ".xmake", os.host(), os.arch(), "repositories", "liteldev-repo"),
         path.join(os.projectdir(), "..", "MeowSidebar", ".xmake", os.host(), os.arch(), "repositories", "liteldev-repo"),
     }
     for _, p in ipairs(candidates) do
-        if os.exists(path.join(p, "packages", "l", "levilamina", "versions", "26_40_0.lua")) then return p end
+        if os.exists(path.join(p, "packages", "l", "levilamina", "versions", "26_60_0.lua")) then return p end
     end
     return nil
 end
@@ -20,14 +22,20 @@ else
 end
 
 if is_config("target_type", "server") then
-    add_requires("levilamina 26.40.0", {configs = {target_type = "server"}})
+    add_requires("levilamina 26.60.0", {configs = {target_type = "server"}})
 else
-    add_requires("levilamina 26.40.0", {configs = {target_type = "client"}})
+    add_requires("levilamina 26.60.0", {configs = {target_type = "client"}})
 end
 
 add_requires("levibuildscript")
 add_requires("zlib")
 add_requires("zstd")
+
+-- 26.60 的 LeviLamina SDK 头里带 dllimport 的模板定义，MSVC 会报 C2491；
+-- 与 LeviLamina 本体一致改用 clang-cl（缓存里的依赖包也是这套工具链）
+if is_plat("windows") then
+    set_toolchains("clang-cl")
+end
 
 if not has_config("vs_runtime") then
     set_runtimes("MD")
@@ -49,11 +57,8 @@ target("Mtps")
     set_languages("c++23")
     set_symbols("debug")
 
-    add_includedirs("../HologramLib/include")
-    add_linkdirs("../HologramLib/build/windows/x64/release")
-    -- 暂时退回普通导入做对照: /DELAYLOAD + delayimp 那一版在本机上会把
-    -- LL 指令接口搞成"内部访问冲突"（见 HoloLoad.cpp 的说明）, 先验一遍是不是它
-    add_links("HologramLib")
+    -- HologramLib 为运行期软依赖（HlibAbi 动态解析）: 只用内嵌的公开头 src/hologramlib/HologramLib.h,
+    -- 不再链接 HologramLib.lib, Mtps.dll 不导入 HologramLib.dll
     -- version.lib: BDS 版本检测的 exe FileVersion 后备路径用（GetFileVersionInfoSize 等）
     add_syslinks("version")
 

@@ -1,4 +1,4 @@
-﻿#include "ArchiveScanner.h"
+#include "ArchiveScanner.h"
 #include "RandomTeleportInternal.h"
 #include "SurfaceRules.h"
 
@@ -43,13 +43,25 @@ int getScanStartY(int dim) {
 static bool isWaterName(std::string const& n) { return n == "water" || n == "flowing_water"; }
 
 // 区块就绪探测（零成本查询, 不触发任何加载）
-// 必须等到 ChunkState::Loaded（终态）才能扫描 —— 之前的阶段子区块还是占位空数据。
+//
+// ⚠ 26.60 起的判定口径（原来是 `>= ChunkState::Loaded`）:
+//   存档**不保存光照**, 从盘上载入的区块拿到方块数据后停在 NeedsLighting/Lighting,
+//   要等引擎给它排上重算光照才会走到 Loaded。落在玩家视野外的落点（RTP 的常态）
+//   往往长时间停在光照阶段, 于是"等 Loaded"永远等不到 → 落点被拒。
+//   但传送真正需要的只是**方块数据**: 地形+装饰做完（DecorationPostProcessed 及以后）就有
+//   完整的方块, 光照只影响明暗。所以就绪阈值下移到 DecorationPostProcessed。
+//   安全性由后续的地表扫描兜底: 方块还没进去的区块扫不到任何"安全列", 不会误传（落地虚空）。
 ChunkState chunkStateAt(Dimension& dim, int blockX, int blockZ) {
-    auto lc = dim.getChunkSource().getExistingChunk(ChunkPos(blockX >> 4, blockZ >> 4));
+    auto& source = dim.getBlockSourceFromMainChunkSource().getChunkSource();
+    auto  lc     = source.getExistingChunk(ChunkPos(blockX >> 4, blockZ >> 4));
     if (!lc) return ChunkState::Unloaded;
     return lc->mLoadState->load();
 }
 bool isChunkReady(Dimension& dim, int blockX, int blockZ) {
+    return chunkStateAt(dim, blockX, blockZ) >= ChunkState::DecorationPostProcessed;
+}
+// 完全就绪（含光照）—— 只用于诊断日志, 传送判定不再依赖它
+bool isChunkFullyLoaded(Dimension& dim, int blockX, int blockZ) {
     return chunkStateAt(dim, blockX, blockZ) >= ChunkState::Loaded;
 }
 
@@ -69,12 +81,25 @@ ScanResult findSurfaceSafe(
     double tpZ = blockZ + 0.5;
     auto blockAt = [&](int y) -> Block const& { return bs.getBlock(BlockPos(blockX, y, blockZ)); };
 
+    // 方块名缓存（性能）: getTypeName() 每次都要构造 std::string（堆分配）, 而一次完整扫描
+    // 要读上千个方块。BDS 里同一种方块通常是同一个 Block 实例, 所以按 &Block 缓一个最近用过的
+    // 名字, 命中率很高 —— 扫描一块的开销大头就是这里的字符串分配。
+    Block const*       nameOfBlock = nullptr;
+    std::string        nameBuf;
+    auto nameOf = [&](Block const& b) -> std::string const& {
+        if (nameOfBlock != &b) {
+            nameBuf.assign(b.getTypeName());
+            nameOfBlock = &b;
+        }
+        return nameBuf;
+    };
+
     // 树叶对找地表是透明的（见 SurfaceRules.h）：穿过它继续往下，落点取它下面的地面，
     // 否则森林里的落点全是树冠顶。读方块比取名字贵，所以下面每处只查一次、判完空气再判树叶。
     auto solidNonLeafAt = [&](int y) -> bool {
         Block const& b = blockAt(y);
         if (b.isAir()) return false;
-        return !isLeafBlockName(b.getTypeName());
+        return !isLeafBlockName(nameOf(b));
     };
 
     // 提示位置上方必须是空气才敢从它开始往下找, 否则可能在悬崖/洞穴内部,
@@ -86,7 +111,7 @@ ScanResult findSurfaceSafe(
             for (int y = from; y >= to; y--) {
                 Block const& bot = blockAt(y);
                 if (bot.isAir()) continue;                 // 先判空气: 多数格子都是空气, 省掉取名字
-                std::string const botName = bot.getTypeName();
+                std::string const& botName = nameOf(bot);
                 if (isWaterName(botName) || dangerSet.count(botName)) continue;
                 if (isLeafBlockName(botName)) continue;    // 树冠: 继续往下找地面
                 if (blockAt(y + 1).isAir() && blockAt(y + 2).isAir()) {
@@ -117,16 +142,17 @@ ScanResult findSurfaceSafe(
     }
 
     res.surfaceY      = surfaceY;   // 地表高度（可能后面判为不可用, 但仍可当下一列的提示）
-    std::string surfaceName = blockAt(surfaceY).getTypeName();
+    std::string const& surfaceName = nameOf(blockAt(surfaceY));
 
     // 地表是水：逐格判定水深（身高 1.8 格: 水深 2 格头就浸水里）
     if (isWaterName(surfaceName)) {
         int depth = 1;
         int floorY = surfaceY - 1;
-        std::string floorName = blockAt(floorY).getTypeName();
-        while (isWaterName(floorName) && depth < 2) {
+        std::string const& floorName0 = nameOf(blockAt(floorY));
+        bool  floorIsWater = isWaterName(floorName0);
+        while (floorIsWater && depth < 2) {
             depth++; floorY--;
-            floorName = blockAt(floorY).getTypeName();
+            floorIsWater = isWaterName(nameOf(blockAt(floorY)));
         }
         if (depth > 1) {
             res.reason    = "深水";
@@ -134,7 +160,7 @@ ScanResult findSurfaceSafe(
             return res;
         }
         Block const& floor = blockAt(floorY);
-        if (floor.isAir() || dangerSet.count(floor.getTypeName())) { res.reason = "水底站不住"; return res; }
+        if (floor.isAir() || dangerSet.count(nameOf(floor))) { res.reason = "水底站不住"; return res; }
         if (!blockAt(surfaceY + 1).isAir()) { res.reason = "水上头格被占"; return res; }
         if (!blockAt(surfaceY + 2).isAir()) { res.reason = "水上头格被占"; return res; }
         res.found = true;
@@ -150,7 +176,7 @@ ScanResult findSurfaceSafe(
     for (int y = surfaceY; y >= minCheckY; y--) {
         Block const& bot = blockAt(y);
         if (bot.isAir()) continue;                 // 先判空气, 免得白取一次方块名
-        std::string const botName = bot.getTypeName();
+        std::string const& botName = nameOf(bot);
         if (isWaterName(botName)) continue;        // 水块：向下找地板
         if (dangerSet.count(botName)) continue;    // 危险方块：向下
         if (isLeafBlockName(botName)) continue;    // 树冠：向下找地面（不在树顶落脚）
@@ -286,6 +312,7 @@ ChunkVerdict resolveChunk(
 ) {
     cheapOut = false;
     if (srcOut) *srcOut = ChunkSource::None;
+    auto& arch = ArchiveScanner::getInstance();
 
     // ① 内存缓存优先: 已加载 chunk 的内存数据最新（玩家刚改动的方块存档层看不到）
     if (isChunkReady(dim, cx << 4, cz << 4)) {
@@ -295,9 +322,9 @@ ChunkVerdict resolveChunk(
         return ChunkVerdict::Unsafe;
     }
 
-    // ② 落点预计算表: 判定退化为一次内存二分（RTP 扩圈的主要路径）
+    // ② 落点表: 判定退化为一次内存二分（full 模式的扩圈主路径; lite 模式基本查不到）
     BedrockLevelReader::Landing ld{};
-    if (ArchiveScanner::getInstance().lookupLanding(cx, cz, dimid, ld)) {
+    if (arch.lookupLanding(cx, cz, dimid, ld)) {
         cheapOut = true;
         if (srcOut) *srcOut = ChunkSource::Table;
         if (ld.state == BedrockLevelReader::LAND_SAFE) {
@@ -307,19 +334,21 @@ ChunkVerdict resolveChunk(
         reason = "落点表:整chunk无安全列";
         return ChunkVerdict::Unsafe;
     }
-    // 表已就绪时, 查不到即"存档确实没有该 chunk"（表覆盖索引里的全部 chunk）。
-    // 这也是一次内存二分, 同样算廉价 —— 否则未生成的荒野会把 tick 预算吃光,
-    // 扩圈一圈要扫几十 tick（扩圈的主要成本应该只是"真去内存扫"的那些块）。
-    if (ArchiveScanner::getInstance().landingsReady()) {
+    // 表覆盖了存档的全部 chunk 时, 查不到即"存档确实没有该 chunk"。
+    // ⚠ 只有 landingsComplete() 才成立: 表被 maxLandings 截断（默认 10 个）时, 查不到只代表
+    //   "没被预计算到", 不能当成 NoData —— 否则整片已生成的区域会被误判成"要生成"。
+    if (arch.landingsComplete()) {
         cheapOut = true;
         reason = "存档无此chunk";
         return ChunkVerdict::NoData;
     }
 
-    // ③ 存档直读兜底: 表还在后台算（启动初期）时, 保持原同步直读行为
-    if (ArchiveScanner::getInstance().ready()) {
+    // ③ 存档直读: 覆盖"full 模式表还没算完"和"lite 模式（没有整表）"两种情况。
+    //    lite 点查只读该 chunk 的 1~2 个数据块（≈0.5ms）, 比"等区块加载"划算得多,
+    //    但仍是真 IO, 所以按调用方的 IO 配额计费（srcOut = Archive）。
+    if (arch.ready()) {
         if (srcOut) *srcOut = ChunkSource::Archive;
-        auto sfc = ArchiveScanner::getInstance().scanChunk(cx, cz, dimid);
+        auto sfc = arch.scanChunk(cx, cz, dimid);
         bool hasAny = false;
         for (int i = 0; i < 256; i++) {
             if (!sfc.block[i].empty() || sfc.height[i] != INT16_MIN) { hasAny = true; break; }
